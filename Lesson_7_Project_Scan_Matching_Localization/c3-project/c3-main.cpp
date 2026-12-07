@@ -38,6 +38,7 @@
 #include <condition_variable>
 #include <memory>
 #include <array>
+#include <deque>
 #include <unordered_map>
 #include <stdexcept>
 #include <string>
@@ -119,6 +120,39 @@ PointCloudT::Ptr structuralPoints(const PointCloudT::ConstPtr& cloud,
     return p;
 }
 
+// Fit a near-horizontal ground plane from low returns. This prevents
+// pitch changes and ground rings from dominating horizontal registration.
+PointCloudT::Ptr scanFeatures(const PointCloudT::ConstPtr& cloud, float floor) {
+    Eigen::Vector3d plane(0,0,floor);
+    for (int it=0; it<3; ++it) {
+        Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+        Eigen::Vector3d b = Eigen::Vector3d::Zero();
+        int n = 0;
+        for (const auto& p : cloud->points) {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+                p.x*p.x+p.y*p.y>400.f) continue;
+            Eigen::Vector3d v(p.x,p.y,1);
+            const double e=p.z-plane.dot(v);
+            if (std::abs(e)>.40) continue;
+            const double w=std::min(1.,.12/std::max(.001,std::abs(e)));
+            H.noalias()+=w*v*v.transpose(); b.noalias()+=w*v*p.z; ++n;
+        }
+        if(n<60) break;
+        H.diagonal().array()+=1e-6;
+        const Eigen::Vector3d candidate=H.ldlt().solve(b);
+        if(!candidate.allFinite() || candidate.head<2>().norm()>.15 ||
+           std::abs(candidate.z()-floor)>.45) break;
+        plane=candidate;
+    }
+    PointCloudT::Ptr features(new PointCloudT);
+    for(const auto& p:cloud->points) {
+        if(!std::isfinite(p.x)||!std::isfinite(p.y)||!std::isfinite(p.z)) continue;
+        if(p.z > plane.dot(Eigen::Vector3d(p.x,p.y,1))+.38)
+            features->push_back(p);
+    }
+    return voxelFilter(features);
+}
+
 struct Cell {
     int x, y, z;
     bool operator==(const Cell& b) const {
@@ -191,6 +225,7 @@ public:
 
 struct Quality {
     float overlap = 0, rmse = 10, cost = 10;
+    float forwardInfo = 0, lateralInfo = 0;
     unsigned pairs = 0;
     bool valid(float overlapMin, float rmseMax) const {
         return pairs >= 40 && overlap >= overlapMin && rmse <= rmseMax;
@@ -217,7 +252,8 @@ Quality score(const Sample& source, SurfaceTarget& target,
     const auto R = t.block<3,3>(0,0);
     const auto tr = t.block<3,1>(0,3);
     const float r2 = radius*radius;
-    double total = 0, sq = 0;
+    double total = 0, sq = 0, forwardInfo = 0, lateralInfo = 0;
+    const Vec3 forward = R.col(0), lateral = R.col(1);
     std::vector<int> id(1);
     std::vector<float> d2(1);
     for (const auto& p : source) {
@@ -229,11 +265,20 @@ Quality score(const Sample& source, SurfaceTarget& target,
             const float a = target.planarity[id[0]];
             total += (1.f-.80f*a)*d2[0] + .80f*a*nd*nd;
             sq += d2[0]; ++q.pairs;
+            // A wall parallel to the road gives no forward constraint.
+            const Vec3 n = target.normals[id[0]];
+            const float w = a * (1.f - .8f*std::abs(n.z()));
+            forwardInfo += w * std::pow(n.dot(forward),2);
+            lateralInfo += w * std::pow(n.dot(lateral),2);
         } else total += r2;
     }
     q.overlap = float(q.pairs)/source.size();
     q.cost = float(total/source.size());
-    if (q.pairs) q.rmse = float(std::sqrt(sq/q.pairs));
+    if (q.pairs) {
+        q.rmse = float(std::sqrt(sq/q.pairs));
+        q.forwardInfo = float(forwardInfo/q.pairs);
+        q.lateralInfo = float(lateralInfo/q.pairs);
+    }
     return q;
 }
 
@@ -273,8 +318,10 @@ Match align(const Sample& source, SurfaceTarget& target, Matrix guess,
             const float planar = target.planarity[i];
             // Ground-like surfaces carry little horizontal information.
             const double surfaceWeight = planar * (1.0 - .8*std::abs(n.z()));
-            const double pointWeight = 1.0 - .92*planar;
-            const double w = std::min(1.0, .28/std::max(.001,double(std::sqrt(d2[0]))));
+            const double pointWeight = 1.0 - .95*planar;
+            const double axial = std::abs(n.dot(R.col(0)));
+            const double featureWeight = 1.0 + 1.5*planar*axial*axial;
+            const double w = featureWeight * std::min(1.0, .35/std::max(.001,double(std::sqrt(d2[0]))));
             Eigen::Matrix<double,3,4> J;
             J.block<3,3>(0,0) = Eigen::Matrix3d::Identity();
             J.col(3) = Vec3(-rp.y(),rp.x(),0).cast<double>();
@@ -310,188 +357,361 @@ public:
         std::cout << "Map ground z=" << ground_ << " m | structural points="
                   << map_.cloud->size() << std::endl;
     }
+
     Matrix update(const PointCloudT::ConstPtr& raw) {
         diagnostics_ = Diagnostics{};
-        if (!raw || raw->size() < 100) {
-            missingFrame(); return pose_;
-        }
+        if (!raw || raw->size() < 100) { missingFrame(); return pose_; }
         const float floor = groundHeight(raw);
-        auto features = voxelFilter(structuralPoints(raw, floor));
+        auto features = scanFeatures(raw, floor);
+        diagnostics_.features = unsigned(features->size());
         if (features->size() < 40) {
             missingFrame(); status_ = "LOST: too few structural points"; return pose_;
         }
         if (!initialized_) {
             pcl::io::savePCDFileASCII("initial_scan.pcd", *raw);
             initialize(features, floor);
-            diagnostics_.features = unsigned(features->size());
             return pose_;
         }
         PointCloudT::Ptr scan(new PointCloudT);
         pcl::transformPointCloud(*features, *scan, calibration_);
-        Sample sample = sampleCloud(scan);
+        const Sample sample = sampleCloud(scan, 1800);
         const Matrix previous = pose_;
-        const Matrix prediction = previous * lastDelta_;
-        Matrix seed = prediction;
-
-        // A local registration to a recent scan estimates motion using
-        // the same physical features, independent of reference-map density.
+        const Matrix oldOdom = odom_;
+        const int elapsed = missed_+1;
+        Matrix localPrediction = odom_;
+        for(int i=0;i<elapsed;++i) localPrediction = localPrediction*velocity_;
+        // The scan-to-scan reference is expressed ONLY in the odometry frame.
+        // Map corrections cannot reset, bias or freeze its accumulated motion.
         Match local;
         bool localOK = false;
         if (keyReady_) {
-            local = align(sample, key_, keyPose_.inverse()*prediction, 9, 1.5f);
-            const Matrix localPose = keyPose_ * local.pose;
-            localOK = local.quality.valid(.38f,.70f) && plausible(previous,localPose);
-            if (localOK) seed = localPose;
-        }
-
-        // Evaluate nearby translation hypotheses in the absolute map.
-        // The local scan is a prediction, not a constraint that can
-        // permanently forbid a better map solution.
-        const Sample coarse = sampleCloud(scan, 600);
-        Matrix bestSeed = seed;
-        Quality bestSeedQ = score(coarse, map_, seed, 1.6f);
-        float bestCost = bestSeedQ.cost;
-        const Vec3 forward = seed.block<3,1>(0,0);
-        const Vec3 side = seed.block<3,1>(0,1);
-        const float spacing = std::max(.20f, 6.f/hz_);
-        const std::array<Vec3,8> shifts = {{
-            spacing*forward, -spacing*forward,
-            2*spacing*forward, -2*spacing*forward,
-            spacing*side, -spacing*side,
-            spacing*(forward+side), spacing*(forward-side)
-        }};
-        for (const auto& shift : shifts) {
-            Matrix h = seed; h.block<3,1>(0,3) += shift;
-            if (!plausible(previous,h)) continue;
-            Quality q = score(coarse,map_,h,1.6f);
-            const float c = q.cost + .025f*shift.squaredNorm();
-            if (q.overlap >= .20f && c < bestCost) {
-                bestCost = c; bestSeed = h; bestSeedQ = q;
+            Matrix seed = keyPose_.inverse()*localPrediction;
+            const Sample coarse = sampleCloud(scan, 550);
+            const Vec3 f = seed.block<3,1>(0,0);
+            const Vec3 l = seed.block<3,1>(0,1);
+            Matrix best = seed;
+            float bestCost = score(coarse,key_,seed,1.2f).cost;
+            const float spacing = std::max(.16f, 5.f/hz_) * std::min(elapsed,3);
+            const std::array<Vec3,8> offsets = {{
+                spacing*f,-spacing*f,2*spacing*f,-2*spacing*f,
+                spacing*l,-spacing*l,spacing*(f+l),spacing*(f-l)
+            }};
+            for(const auto& offset: offsets) {
+                Matrix h=seed; h.block<3,1>(0,3)+=offset;
+                if(!plausible(oldOdom,keyPose_*h,elapsed)) continue;
+                const float c=score(coarse,key_,h,1.2f).cost+.018f*offset.squaredNorm();
+                if(c<bestCost){best=h;bestCost=c;}
+            }
+            local=align(sample,key_,best,12,1.45f);
+            const Matrix candidate=keyPose_*local.pose;
+            localOK=local.quality.valid(.36f,.70f) &&
+                plausible(oldOdom,candidate,elapsed);
+            if(localOK) {
+                odom_=candidate;
+                // In a geometrically uninformative direction, preserve
+                // a measured motion prior instead of trusting nearest-ring bias.
+                // Both predictions are derived only from LiDAR.
+                const Vec3 ff=oldOdom.block<3,1>(0,0);
+                const Vec3 diff=localPrediction.block<3,1>(0,3)-odom_.block<3,1>(0,3);
+                const float weakness=std::max(0.f,1.f-local.quality.forwardInfo/.035f);
+                odom_.block<3,1>(0,3)+=.65f*weakness*ff*diff.dot(ff);
             }
         }
-
-        Match absolute = align(sample, map_, bestSeed, 12, 1.8f);
-        bool mapOK = absolute.quality.valid(.24f,.78f) &&
-            plausible(previous,absolute.pose);
-        // If the first absolute result is weak, try the independent
-        // prediction as well. Never use a distant global hypothesis.
-        if (!mapOK) {
-            Match retry = align(sample,map_,prediction,12,2.0f);
-            if (retry.quality.valid(.24f,.78f) && plausible(previous,retry.pose)) {
-                absolute = retry; mapOK = true;
-            }
-        }
-
-        // Absolute map alignment is primary. When the map contains too
-        // little structure, a recent-scan match supplies the increment.
-        if (mapOK) {
-            pose_ = absolute.pose;
-            status_ = "3D surface map ICP";
-        } else if (localOK) {
-            pose_ = seed;
-            status_ = "3D scan odometry (map weak)";
+        if(!localOK) {
+            // A short dropout may use a LiDAR-derived motion extrapolation.
+            // It is not used to build a new odometry reference.
+            odom_=localPrediction;
+            ++localFailures_;
         } else {
-            pose_ = previous;
-            status_ = "LOST: structural match unavailable";
+            localFailures_=0;
+            // Estimate per-tick velocity from the accepted *odometry* increment.
+            const Matrix d=oldOdom.inverse()*odom_;
+            Matrix measured=yawTransform(yawOf(d)/elapsed,d(2,3)/elapsed);
+            measured.block<2,1>(0,3)=d.block<2,1>(0,3)/float(elapsed);
+            // A time-consistent prediction is used only as an ICP initial guess.
+            const float a=.60f;
+            const float yaw=(1-a)*yawOf(velocity_)+a*yawOf(measured);
+            const Vec3 tr=(1-a)*velocity_.block<3,1>(0,3)+a*measured.block<3,1>(0,3);
+            velocity_=yawTransform(yaw,tr.z());
+            velocity_.block<3,1>(0,3)=tr;
         }
-        lastDelta_ = previous.inverse()*pose_;
+        missed_=0;
 
-        // Advance the recent-scan anchor on time, even when displacement
-        // was estimated as zero. Otherwise a frozen keyframe can lock ICP.
-        if (++keyAge_ >= std::max(2,hz_/5) || !keyReady_) {
-            keyReady_ = key_.build(scan);
-            keyPose_ = pose_;
-            keyAge_ = 0;
+        // Store a few independent odometry keyframes. The local submap
+        // overlaps several successive scans, removing single-ring aliasing.
+        if(localOK && (++keyAge_ >= std::max(2,hz_/6) || !keyReady_)) {
+            addKeyframe(scan);
         }
-        diagnostics_.features = unsigned(features->size());
-        diagnostics_.localOverlap = local.quality.overlap;
-        diagnostics_.localRmse = local.quality.rmse;
-        diagnostics_.mapOverlap = absolute.quality.overlap;
-        diagnostics_.mapRmse = absolute.quality.rmse;
-        diagnostics_.step = xyDistance(lastDelta_);
-        diagnostics_.mapOK = mapOK;
-        diagnostics_.localOK = localOK;
-        if (++updates_ % std::max(1,hz_/2)==0)
-            std::cout << status_ << " | features: " << diagnostics_.features
-                      << " | map overlap: " << 100*diagnostics_.mapOverlap
-                      << "% | RMSE: " << diagnostics_.mapRmse
-                      << " | local overlap: " << 100*diagnostics_.localOverlap
-                      << "% | step: " << diagnostics_.step << " m"
-                      << " | x/y: " << pose_(0,3) << ", " << pose_(1,3)
-                      << std::endl;
+
+        const Matrix prediction=mapFromOdom_*odom_;
+        // Markov-style prediction: propagate the accepted pose using
+        // independent LiDAR motion, then evaluate multiple map hypotheses.
+        // A sequence of past scans disambiguates repeated facades.
+        const Sample currentMap=mapSample(scan,1200);
+        const Sample sequence=makeSequence(currentMap);
+        const Sample coarse=thin(sequence,650);
+        Matrix seed=prediction;
+        Quality seedQ=score(coarse,map_,seed,1.6f);
+        const Vec3 f=prediction.block<3,1>(0,0), l=prediction.block<3,1>(0,1);
+        float bestCost=seedQ.cost;
+        // Search is centred on the motion prediction, NOT the map origin.
+        // The prior excludes equally plausible distant facade matches.
+        for(int i=-4;i<=4;++i) {
+            if(i==0)continue;
+            const float d=.35f*i;
+            Matrix h=prediction; h.block<3,1>(0,3)+=d*f;
+            const Quality q=score(coarse,map_,h,1.6f);
+            const float c=q.cost+.025f*d*d;
+            if(c<bestCost){bestCost=c;seed=h;}
+        }
+        for(float d:{-.55f,-.25f,.25f,.55f}) {
+            Matrix h=prediction;h.block<3,1>(0,3)+=d*l;
+            const Quality q=score(coarse,map_,h,1.6f);
+            const float c=q.cost+.025f*d*d;
+            if(c<bestCost){bestCost=c;seed=h;}
+        }
+        // Refine the best hypothesis using 3-D surfaces from the current
+        // scan and its short trajectory. This is scan-to-map, not SLAM
+        // against ground truth. The prior and validation are separate.
+        Match absolute=align(sequence,map_,seed,14,1.8f);
+        const Quality predictedQ=score(sequence,map_,prediction,1.3f);
+        const Quality currentQ=score(currentMap,map_,absolute.pose,1.3f);
+        const Vec3 innovation=absolute.pose.block<3,1>(0,3)-prediction.block<3,1>(0,3);
+        const float dyaw=yawOf(prediction.inverse()*absolute.pose);
+        // A low-overlap subregion can look very precise while matching
+        // the wrong facade. Require coverage comparable to initialization
+        // whenever the independent scan registration is healthy.
+        const float coverage=localOK ? clamp(.83f*initialOverlap_,.32f,.75f)
+                                     : clamp(.65f*initialOverlap_,.25f,.60f);
+        const float currentCoverage=std::max(.25f,coverage-.08f);
+        bool mapOK=absolute.quality.valid(coverage,.72f) &&
+                   currentQ.valid(currentCoverage,.76f) &&
+                   absolute.quality.cost<=predictedQ.cost+.015f &&
+                   innovation.head<2>().norm()<1.65f &&
+                   std::abs(innovation.z())<.45f &&
+                   std::abs(dyaw)<.10f;
+        float forwardGain=0, lateralGain=0;
+        float sharpF=0, sharpL=0;
+        Matrix corrected=prediction;
+        if (mapOK) {
+            // Directional likelihood curvature: identical walls can have
+            // excellent overlap but almost no longitudinal information.
+            sharpF=sharpness(sequence,absolute.pose,f);
+            sharpL=sharpness(sequence,absolute.pose,l);
+            const float coverageGain=clamp((absolute.quality.overlap-coverage)/.10f,0.f,1.f);
+            // Relative coverage is an observation-likelihood gate.
+            // A low coverage result has little authority over healthy odometry.
+            const float qualityGain=localOK ? coverageGain : std::max(.35f,coverageGain);
+            forwardGain=qualityGain*confidence(absolute.quality.forwardInfo,sharpF);
+            lateralGain=qualityGain*confidence(absolute.quality.lateralInfo,sharpL);
+            // Large innovations must agree over several scans. A single
+            // ambiguous local minimum may never move the estimate metres.
+            const float axial=innovation.dot(f);
+            const float side=innovation.dot(l);
+            if(std::abs(axial)>.45f) {
+                if(axial*pendingAxial_>0 && std::abs(axial-pendingAxial_)<.45f)
+                    ++pendingCount_;
+                else pendingCount_=1;
+                pendingAxial_=axial;
+                if(pendingCount_<3) forwardGain=0;
+            } else {pendingCount_=0;pendingAxial_=0;}
+            // Use the measurement as an innovation, not as odometry.
+            // Limit correction speed, not the true vehicle's motion.
+            const float limit=.24f*20.f/hz_;
+            const float df=clamp(forwardGain*axial,-limit,limit);
+            const float dl=clamp(lateralGain*side,-limit,limit);
+            corrected.block<3,1>(0,3)+=df*f+dl*l;
+            corrected(2,3)+=clamp(.45f*qualityGain*innovation.z(),-.10f,.10f);
+            corrected.block<3,3>(0,0)=
+                Eigen::AngleAxisf(clamp(.65f*qualityGain*dyaw,-.025f,.025f),Vec3::UnitZ())
+                .toRotationMatrix()*prediction.block<3,3>(0,0);
+            // Correct the fixed-map -> odometry relation only.
+            mapFromOdom_=corrected*odom_.inverse();
+        } else {
+            pendingCount_=0;pendingAxial_=0;
+        }
+        pose_=corrected;
+
+        if(!localOK && !mapOK) status_="LOST: unconfirmed LiDAR prediction";
+        else if(!mapOK) status_="Independent LiDAR odometry (map weak)";
+        else if(forwardGain<.18f) status_="Map lateral + LiDAR motion (ambiguous axial)";
+        else status_="Sequence map ICP + independent LiDAR odometry";
+
+        // Reacquire a local reference after a prolonged actual sensor
+        // outage. The uncertainty remains visible; never reset the map pose.
+        if(!keyReady_ || localFailures_>=std::max(3,hz_/2)) {
+            keyframes_.clear();
+            addKeyframe(scan);
+            localFailures_=0;
+        }
+        diagnostics_.localOverlap=local.quality.overlap;
+        diagnostics_.localRmse=local.quality.rmse;
+        diagnostics_.mapOverlap=absolute.quality.overlap;
+        diagnostics_.mapRmse=absolute.quality.rmse;
+        diagnostics_.step=xyDistance(previous.inverse()*pose_);
+        diagnostics_.mapOK=mapOK;diagnostics_.localOK=localOK;
+        diagnostics_.odomStep=xyDistance(oldOdom.inverse()*odom_);
+        diagnostics_.forwardInfo=absolute.quality.forwardInfo;
+        diagnostics_.lateralInfo=absolute.quality.lateralInfo;
+        diagnostics_.sharpF=sharpF; diagnostics_.sharpL=sharpL;
+        diagnostics_.forwardGain=forwardGain;diagnostics_.lateralGain=lateralGain;
+        diagnostics_.axialInnovation=innovation.dot(f);
+        diagnostics_.odomX=odom_(0,3); diagnostics_.odomY=odom_(1,3);
+        if(++updates_%std::max(1,hz_/2)==0)
+            std::cout<<status_<<" | odom step: "<<diagnostics_.odomStep
+                     <<" m | map overlap: "<<100*diagnostics_.mapOverlap
+                     <<"% | map rmse: "<<diagnostics_.mapRmse
+                     <<" | forward information: "<<diagnostics_.forwardInfo
+                     <<" | sharpness: "<<sharpF<<" | gain: "<<forwardGain
+                     <<" | odom x/y: "<<odom_(0,3)<<", "<<odom_(1,3)
+                     <<" | estimate x/y: "<<pose_(0,3)<<", "<<pose_(1,3)
+                     <<std::endl;
         return pose_;
     }
+
     Matrix scanTransform() const { return pose_*calibration_; }
     bool initialized() const { return initialized_; }
     const std::string& status() const { return status_; }
     void missingFrame() {
-        diagnostics_ = Diagnostics{};
-        lastDelta_ = Matrix::Identity();
-        // Allow a fresh local anchor when the next scan arrives.
-        keyReady_ = false;
-        status_ = "LOST: LiDAR frame unavailable";
+        diagnostics_=Diagnostics{};
+        if(initialized_) ++missed_;
+        status_="LOST: LiDAR frame unavailable";
     }
     void writeDiagnostics(std::ostream& out) const {
-        out << diagnostics_.features << ',' << diagnostics_.localOverlap << ','
-            << diagnostics_.localRmse << ',' << diagnostics_.mapOverlap << ','
-            << diagnostics_.mapRmse << ',' << diagnostics_.step << ','
-            << diagnostics_.localOK << ',' << diagnostics_.mapOK;
+        out<<diagnostics_.features<<','<<diagnostics_.localOverlap<<','
+           <<diagnostics_.localRmse<<','<<diagnostics_.mapOverlap<<','
+           <<diagnostics_.mapRmse<<','<<diagnostics_.step<<','
+           <<diagnostics_.localOK<<','<<diagnostics_.mapOK<<','
+           <<diagnostics_.odomStep<<','<<diagnostics_.forwardInfo<<','
+           <<diagnostics_.lateralInfo<<','<<diagnostics_.sharpF<<','
+           <<diagnostics_.sharpL<<','<<diagnostics_.forwardGain<<','
+           <<diagnostics_.lateralGain<<','<<diagnostics_.axialInnovation<<','
+           <<diagnostics_.odomX<<','<<diagnostics_.odomY;
     }
 private:
     struct Diagnostics {
         unsigned features=0;
-        float localOverlap=0, localRmse=10, mapOverlap=0, mapRmse=10, step=0;
+        float localOverlap=0,localRmse=10,mapOverlap=0,mapRmse=10,step=0;
         bool localOK=false,mapOK=false;
+        float odomStep=0,forwardInfo=0,lateralInfo=0,sharpF=0,sharpL=0;
+        float forwardGain=0,lateralGain=0,axialInnovation=0,odomX=0,odomY=0;
     } diagnostics_;
 
-    bool plausible(const Matrix& a, const Matrix& b) const {
-        const Matrix delta = a.inverse()*b;
-        return b.allFinite() && delta.allFinite() &&
-            xyDistance(delta) <= 35.f/hz_+.10f &&
-            std::abs(delta(2,3)) < .25f &&
-            angleOf(delta) < 2.5f/hz_+.025f;
-    }
+    struct Keyframe {
+        Matrix pose;
+        PointCloudT::Ptr scan;
+        Sample mapPoints;
+        EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+    };
 
-    void initialize(const PointCloudT::ConstPtr& features, float floor) {
-        const Sample sample = sampleCloud(features,1200);
-        calibration_ = yawTransform(0,ground_-floor);
-        const Quality initial = score(sample,map_,calibration_,1.6f);
-        Quality best = initial;
-        // The map origin is supplied by the exercise. Correct only the
-        // constant sensor height and, if clearly required, initial axes.
-        // No translation in x/y and no reflection are invented.
-        if (!initial.valid(.40f,.75f)) {
-            for (int deg=-180; deg<180; deg+=15) {
-                const Matrix h = yawTransform(float(deg*pi/180.),ground_-floor);
-                Quality q = score(sample,map_,h,1.6f);
-                if (q.overlap > initial.overlap+.10f &&
-                    q.cost + .08f < best.cost) {
-                    calibration_=h; best=q;
+    static float clamp(float v,float lo,float hi) {
+        return std::max(lo,std::min(hi,v));
+    }
+    bool plausible(const Matrix& a,const Matrix& b,int elapsed) const {
+        const Matrix d=a.inverse()*b;
+        const int n=std::min(elapsed,10);
+        return b.allFinite() && d.allFinite() &&
+            xyDistance(d)<=n*(35.f/hz_+.10f) &&
+            std::abs(d(2,3))<n*.30f &&
+            angleOf(d)<n*(2.5f/hz_+.025f);
+    }
+    static Sample thin(const Sample& source,unsigned limit) {
+        Sample result;
+        const size_t stride=std::max<size_t>(1,(source.size()+limit-1)/limit);
+        for(size_t i=0;i<source.size();i+=stride)result.push_back(source[i]);
+        return result;
+    }
+    // The reference map was generated with shorter sensor range; distant
+    // valid returns still help local odometry but should not dominate the
+    // absolute map likelihood as unmatched points.
+    Sample mapSample(const PointCloudT::ConstPtr& scan,unsigned limit) const {
+        Sample all;
+        for(const auto& p:scan->points)
+            if(p.x*p.x+p.y*p.y<32.f*32.f)all.push_back(xyz(p));
+        return thin(all,limit);
+    }
+    void addKeyframe(const PointCloudT::Ptr& scan) {
+        keyframes_.push_back(Keyframe{odom_,scan,mapSample(scan,300)});
+        while(keyframes_.size()>5)keyframes_.pop_front();
+        keyPose_=odom_;
+        PointCloudT::Ptr combined(new PointCloudT);
+        // Build a local 3-D submap from the three most recent accepted scans.
+        for(size_t i=keyframes_.size()>3?keyframes_.size()-3:0;i<keyframes_.size();++i) {
+            const Matrix t=keyPose_.inverse()*keyframes_[i].pose;
+            PointCloudT transformed;
+            pcl::transformPointCloud(*keyframes_[i].scan,transformed,t);
+            for(const auto& p:transformed.points)combined->push_back(p);
+        }
+        keyReady_=key_.build(combined);keyAge_=0;
+    }
+    Sample makeSequence(const Sample& current) const {
+        Sample sequence=current;
+        // Express every historical sample in the current odometry frame.
+        // This is a fixed-lag scan sequence, not a ground-truth trajectory.
+        const Matrix inv=odom_.inverse();
+        for(const auto& k:keyframes_) {
+            const Matrix rel=inv*k.pose;
+            if(xyDistance(rel)<.10f)continue; // avoid duplicate stationary scans
+            for(const Vec3& p:k.mapPoints)
+                sequence.push_back(rel.block<3,3>(0,0)*p+rel.block<3,1>(0,3));
+        }
+        return thin(sequence,2200);
+    }
+    float sharpness(const Sample& sequence,const Matrix& pose,const Vec3& axis) {
+        // Evaluate symmetric perturbations. A flat or one-sided profile
+        // indicates ambiguity, even if nearest-neighbour RMSE is small.
+        const Sample s=thin(sequence,900);
+        const float base=score(s,map_,pose,1.3f).cost;
+        Matrix a=pose,b=pose;
+        a.block<3,1>(0,3)+=.50f*axis;
+        b.block<3,1>(0,3)-=.50f*axis;
+        const float ca=score(s,map_,a,1.3f).cost;
+        const float cb=score(s,map_,b,1.3f).cost;
+        return std::max(0.f,std::min(ca,cb)-base);
+    }
+    static float confidence(float information,float sharpness) {
+        // The two terms test different failure modes: absence of normals
+        // versus ambiguity in the observed likelihood landscape.
+        const float geom=clamp(information/.055f,0.f,1.f);
+        const float unique=clamp((sharpness-.001f)/.022f,0.f,1.f);
+        return .85f*geom*unique;
+    }
+    void initialize(const PointCloudT::Ptr& features,float floor) {
+        const Sample sample=sampleCloud(features,1200);
+        calibration_=yawTransform(0,ground_-floor);
+        const Quality initial=score(sample,map_,calibration_,1.6f);
+        Quality best=initial;
+        if(!initial.valid(.40f,.75f)){
+            for(int deg=-180;deg<180;deg+=15){
+                const Matrix h=yawTransform(float(deg*pi/180.),ground_-floor);
+                const Quality q=score(sample,map_,h,1.6f);
+                if(q.overlap>initial.overlap+.10f && q.cost+.08f<best.cost){
+                    calibration_=h;best=q;
                 }
             }
         }
         PointCloudT::Ptr scan(new PointCloudT);
         pcl::transformPointCloud(*features,*scan,calibration_);
-        keyReady_ = key_.build(scan);
-        pose_=keyPose_=lastDelta_=Matrix::Identity();
+        pose_=odom_=velocity_=mapFromOdom_=Matrix::Identity();
+        addKeyframe(scan);
+        initialOverlap_=score(mapSample(scan,1200),map_,Matrix::Identity(),1.3f).overlap;
         initialized_=true;
-        std::cout << "Initial structural overlap: " << 100*best.overlap
-                  << "% | RMSE: " << best.rmse << " m"
-                  << " | scan ground z: " << floor << " m"
-                  << " | fixed yaw correction: " << yawOf(calibration_)*180/pi
-                  << " deg | fixed z correction: " << ground_-floor << " m"
-                  << std::endl;
-        status_ = best.valid(.24f,.85f) ? "Map initialized" :
-            "MAP MISMATCH: check initial scan";
+        std::cout<<"Initial structural overlap: "<<100*best.overlap
+                 <<"% | RMSE: "<<best.rmse<<" m | scan ground z: "<<floor
+                 <<" | fixed yaw correction: "<<yawOf(calibration_)*180/pi
+                 <<" deg | fixed z correction: "<<ground_-floor<<" m"<<std::endl;
+        status_=best.valid(.24f,.85f)?"Map initialized":"MAP MISMATCH: check initial scan";
     }
-
     const int hz_;
     const float ground_;
     SurfaceTarget map_,key_;
-    Matrix pose_=Matrix::Identity(), lastDelta_=Matrix::Identity();
+    Matrix pose_=Matrix::Identity(),odom_=Matrix::Identity();
+    Matrix velocity_=Matrix::Identity(),mapFromOdom_=Matrix::Identity();
     Matrix keyPose_=Matrix::Identity(),calibration_=Matrix::Identity();
+    std::deque<Keyframe,Eigen::aligned_allocator<Keyframe>> keyframes_;
     bool initialized_=false,keyReady_=false;
-    int keyAge_=0,updates_=0;
+    int keyAge_=0,updates_=0,missed_=0,localFailures_=0,pendingCount_=0;
+    float pendingAxial_=0,initialOverlap_=0;
     std::string status_="Waiting for LiDAR";
 };
 
@@ -633,7 +853,7 @@ int main(int argc, char** argv) try {
         }
     }
     const double simulationDt = 1.0 / updateHz;
-    std::cout << "Mode: LiDAR-only 3D surface registration" << std::endl;
+    std::cout << "Mode: independent LiDAR odometry + sequence map registration" << std::endl;
     PointCloudT::Ptr mapCloud(new PointCloudT);
     if (pcl::io::loadPCDFile("map.pcd", *mapCloud) < 0 ||
         mapCloud->empty()) {
@@ -655,7 +875,7 @@ int main(int argc, char** argv) try {
         std::ofstream out("replay_result.csv");
         out << "frame,estimate_x,estimate_y,estimate_z,estimate_yaw,"
                "features,local_overlap,local_rmse,map_overlap,map_rmse,step_m,"
-               "local_ok,map_ok,status\n";
+               "local_ok,map_ok,odom_step,forward_info,lateral_info,forward_sharpness,lateral_sharpness,forward_gain,lateral_gain,axial_innovation,odom_x,odom_y,status\n";
         unsigned frames = 0;
         std::uint64_t previousFrame = 0;
         for (;;) {
@@ -764,7 +984,7 @@ int main(int argc, char** argv) try {
     diagnostics << "frame,scan_received,processing_ms,distance_m,"
         "true_x,true_y,estimate_x,estimate_y,pose_error_m,max_error_m,"
         "features,local_overlap,local_rmse,map_overlap,map_rmse,step_m,"
-        "local_ok,map_ok,status\n";
+        "local_ok,map_ok,odom_step,forward_info,lateral_info,forward_sharpness,lateral_sharpness,forward_gain,lateral_gain,axial_innovation,odom_x,odom_y,status\n";
     diagnostics << std::fixed << std::setprecision(6);
     unsigned wallUpdateCount = 0;
     double wallUpdatesHz = 0.0;
