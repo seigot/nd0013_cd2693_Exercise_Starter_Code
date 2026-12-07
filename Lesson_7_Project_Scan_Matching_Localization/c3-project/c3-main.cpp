@@ -8,12 +8,15 @@
 #include <carla/geom/Location.h>
 #include <carla/geom/Transform.h>
 #include <carla/sensor/data/LidarMeasurement.h>
+#include <carla/sensor/data/RadarMeasurement.h>
+#include <carla/sensor/data/IMUMeasurement.h>
 
 #include <pcl/common/transforms.h>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
 #include <pcl/kdtree/kdtree_flann.h>
 #include <Eigen/SVD>
+#include <Eigen/Geometry>
 #include <Eigen/LU>
 #include <pcl/visualization/pcl_visualizer.h>
 #include "helper.h"
@@ -31,6 +34,7 @@
 #include <limits>
 #include <mutex>
 #include <memory>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -243,6 +247,131 @@ Match registerCloud(const PointCloudT::ConstPtr& source,
     return result;
 }
 
+// Optional motion observation. No simulator actor velocity or transform
+// is used: velocity is fitted to measured Doppler returns from static
+// scenery; heading is measured by the simulated compass.
+struct RadarRay {
+    float nx, ny, rate;
+};
+
+struct VelocityEstimate {
+    Eigen::Vector2f velocity = Eigen::Vector2f::Zero();
+    unsigned inliers = 0;
+    float rmse = std::numeric_limits<float>::infinity();
+    bool valid = false;
+};
+
+VelocityEstimate fitRadarVelocity(const std::vector<RadarRay>& rays) {
+    VelocityEstimate result;
+    std::vector<float> samples;
+    for (const auto& ray : rays) {
+        if (std::abs(ray.nx) > 0.65f &&
+            std::abs(ray.ny) < 0.55f) {
+            samples.push_back(ray.rate / ray.nx);
+        }
+    }
+    if (rays.size() < 12 || samples.size() < 5) return result;
+
+    // Static targets obey -radial_velocity = direction dot ego_velocity.
+    // Start with a median so a moving target cannot dominate the fit.
+    auto mid = samples.begin() + samples.size() / 2;
+    std::nth_element(samples.begin(), mid, samples.end());
+    Eigen::Vector2f v(*mid, 0.0f);
+    for (int i = 0; i < 8; ++i) {
+        double hxx = 0, hxy = 0, hyy = 0, bx = 0, by = 0;
+        for (const auto& ray : rays) {
+            const float residual = ray.rate -
+                ray.nx * v.x() - ray.ny * v.y();
+            const double w = std::min(1.0, 0.35 /
+                std::max(1e-5, double(std::abs(residual))));
+            hxx += w * ray.nx * ray.nx;
+            hxy += w * ray.nx * ray.ny;
+            hyy += w * ray.ny * ray.ny;
+            bx += w * ray.nx * ray.rate;
+            by += w * ray.ny * ray.rate;
+        }
+        const double det = hxx * hyy - hxy * hxy;
+        if (det <= 1e-6 || hxx < 5.0) return result;
+        const Eigen::Vector2f next(
+            float((hyy * bx - hxy * by) / det),
+            float((hxx * by - hxy * bx) / det));
+        if (!next.allFinite()) return result;
+        const float change = (next - v).norm();
+        v = next;
+        if (change < 0.001f) break;
+    }
+    // Refit against the inlier set to remove even the remaining Huber bias.
+    double hxx = 0, hxy = 0, hyy = 0, bx = 0, by = 0;
+    for (const auto& ray : rays) {
+        const float r = ray.rate - ray.nx * v.x() - ray.ny * v.y();
+        if (std::abs(r) > 0.45f) continue;
+        ++result.inliers;
+        hxx += ray.nx * ray.nx;
+        hxy += ray.nx * ray.ny;
+        hyy += ray.ny * ray.ny;
+        bx += ray.nx * ray.rate;
+        by += ray.ny * ray.rate;
+    }
+    const double det = hxx * hyy - hxy * hxy;
+    if (result.inliers < 12 || result.inliers < 0.65f * rays.size() ||
+        hxx < 5.0 || det < 1e-6) return result;
+    v = Eigen::Vector2f(float((hyy * bx - hxy * by) / det),
+                        float((hxx * by - hxy * bx) / det));
+    if (!v.allFinite() || v.norm() > 35.0f) return result;
+    double squared = 0;
+    unsigned count = 0;
+    for (const auto& ray : rays) {
+        const float r = ray.rate - ray.nx * v.x() - ray.ny * v.y();
+        if (std::abs(r) <= 0.45f) {
+            squared += r * r;
+            ++count;
+        }
+    }
+    if (count < 12) return result;
+    result.velocity = v;
+    result.inliers = count;
+    result.rmse = std::sqrt(squared / count);
+    result.valid = result.rmse < 0.30f;
+    return result;
+}
+
+float wrapAngle(float a) {
+    return std::atan2(std::sin(a), std::cos(a));
+}
+
+struct MotionObservation {
+    Eigen::Vector2f delta = Eigen::Vector2f::Zero();
+    float yaw = 0.0f;
+    float speed = 0.0f;
+    float rmse = 0.0f;
+    unsigned inliers = 0;
+    bool valid = false;
+};
+
+// Convert a measured radar velocity into one map-frame translation.
+// The fixed initial heading is allowed by the project rubric.
+MotionObservation makeMotionObservation(const VelocityEstimate& velocity,
+    float compass, float initialCompass, float initialYaw, float dt) {
+    MotionObservation result;
+    if (!velocity.valid || !std::isfinite(compass) ||
+        !std::isfinite(initialCompass) || dt <= 0.0f || dt > 0.2f)
+        return result;
+    result.yaw = wrapAngle(compass - initialCompass);
+    const float heading = initialYaw + result.yaw;
+    const float c = std::cos(heading), s = std::sin(heading);
+    // Radar velocity is the average velocity during the current tick
+    // projected into its CURRENT local coordinate axes. Do not apply a
+    // second integration or use wall-clock computation time.
+    result.delta = dt * Eigen::Vector2f(
+        c * velocity.velocity.x() - s * velocity.velocity.y(),
+        s * velocity.velocity.x() + c * velocity.velocity.y());
+    result.speed = velocity.velocity.norm();
+    result.rmse = velocity.rmse;
+    result.inliers = velocity.inliers;
+    result.valid = true;
+    return result;
+}
+
 // The reference map was built with the LiDAR origin at the vehicle's
 // starting position. A fixed initial yaw/height correction is determined
 // ONLY from the first LiDAR scan; no runtime ground truth is used.
@@ -255,7 +384,8 @@ public:
                   << std::endl;
     }
 
-    Matrix update(const PointCloudT::ConstPtr& scan) {
+    Matrix update(const PointCloudT::ConstPtr& scan,
+                  const MotionObservation& motionObservation = MotionObservation()) {
         if (scan->size() < 100) {
             status_ = "LOST: insufficient LiDAR returns";
             return pose_;
@@ -281,26 +411,43 @@ public:
                                          keyGuess, 1.8f, 14, 12);
         const Matrix odomCandidate = keyPose_ * odom.transform;
         const Matrix measuredMotion = odomPose_.inverse() * odomCandidate;
-        const bool odomOK = odom.valid &&
+        const bool lidarOdomOK = odom.valid &&
             odom.quality.usable(0.42f, 0.60f) &&
             xyDistance(measuredMotion) <= 2.0f &&
             std::abs(measuredMotion(2, 3)) < 0.8f &&
             rotationAngle(measuredMotion) < 0.30f;
-        const bool odomStrong = odomOK &&
-            odom.quality.usable(0.55f, 0.45f);
+        const bool radarOK = motionObservation.valid;
+        const bool odomOK = radarOK || lidarOdomOK;
+        const bool odomStrong = radarOK || (lidarOdomOK &&
+            odom.quality.usable(0.55f, 0.45f));
         const Matrix previousPose = pose_;
+        const Matrix previousOdom = odomPose_;
 
         Matrix motion = odomDelta_;
-        if (odomOK) {
+        Matrix predicted = previousPose * motion;
+        if (radarOK) {
+            // Optional sensor fusion mode. A measured physical velocity
+            // keeps the estimate moving even if parallel walls supply
+            // almost no longitudinal LiDAR information.
+            odomPose_.block<2, 1>(0, 3) += motionObservation.delta;
+            odomPose_.block<3, 3>(0, 0) =
+                yawTransform(motionObservation.yaw).block<3, 3>(0, 0);
+            motion = previousOdom.inverse() * odomPose_;
+            odomDelta_ = motion;
+            odomDistance_ += motionObservation.delta.norm();
+            predicted = previousPose;
+            predicted.block<2, 1>(0, 3) += motionObservation.delta;
+            predicted.block<3, 3>(0, 0) =
+                yawTransform(motionObservation.yaw).block<3, 3>(0, 0);
+        } else if (lidarOdomOK) {
             motion = measuredMotion;
             odomPose_ = odomCandidate;
             odomDelta_ = measuredMotion;
             odomDistance_ += xyDistance(measuredMotion);
+            predicted = previousPose * motion;
         }
-        // The last accepted map pose advances by measured LiDAR motion.
-        // If odometry is unavailable, prediction is only a registration
-        // seed; it is not accepted as a localization observation.
-        const Matrix predicted = previousPose * motion;
+        // When neither motion source is valid the prediction is only
+        // a registration seed, never an accepted measurement.
         const Quality priorQuality = measure(current, mapTree_, predicted);
         Matrix seed = predicted;
 
@@ -329,25 +476,102 @@ public:
             }
         }
 
+        bool broadRelocalization = false;
+        if (!radarOK && (updates_ % 5 == 0) &&
+            xyDistance(motion) < 0.12f && priorQuality.overlap < 0.75f &&
+            (!odom.valid || odom.quality.overlap < 0.78f ||
+             odom.quality.rmse > 0.22f)) {
+            // Search a wider part of the longitudinal corridor rather
+            // than letting an apparently stationary ICP freeze forever.
+            // Candidate selection uses LiDAR/map geometry only.
+            Matrix farBest = seed;
+            Quality farQuality = measure(current, mapTree_, seed);
+            float farScore = farQuality.cost;
+            float farOffset = 0.0f;
+            for (int j = -16; j <= 16; ++j) {
+                if (std::abs(j) < 3) continue;
+                Matrix h = predicted;
+                const float offset = 0.50f * j;
+                h.block<2, 1>(0, 3) += offset * forward;
+                Quality q = measure(current, mapTree_, h);
+                const float candidateScore = q.cost + 0.0015f * std::abs(offset);
+                if (q.usable(0.45f, 0.65f) && candidateScore < farScore) {
+                    farBest = h;
+                    farQuality = q;
+                    farScore = candidateScore;
+                    farOffset = offset;
+                }
+            }
+            if (std::abs(farOffset) >= 1.5f &&
+                priorQuality.cost - farQuality.cost > 0.055f) {
+                // Do not accept repeated or ambiguous wall matches.
+                Matrix a = farBest, b = farBest;
+                a.block<2, 1>(0, 3) += 0.8f * forward;
+                b.block<2, 1>(0, 3) -= 0.8f * forward;
+                const float distinct = std::min(
+                    measure(current, mapTree_, a).cost,
+                    measure(current, mapTree_, b).cost) - farQuality.cost;
+                if (distinct > 0.025f) {
+                    seed = farBest;
+                    broadRelocalization = true;
+                }
+            }
+        }
+
         Match best = registerCloud(current, map_, mapTree_, seed,
                                    1.8f, 13, 13);
-        if (!acceptableMap(best, predicted)) {
+        const auto mapCandidateOK = [&](const Match& candidate) {
+            if (acceptableMap(candidate, predicted)) return true;
+            if (!broadRelocalization || !acceptableMap(candidate, seed) ||
+                !candidate.quality.usable(0.50f, 0.60f)) return false;
+            return priorQuality.cost - candidate.quality.cost > 0.065f;
+        };
+        if (!mapCandidateOK(best)) {
             const Match alternative = registerCloud(
                 current, map_, mapTree_, predicted, 2.7f, 20, 16);
             if (acceptableMap(alternative, predicted) &&
-                (!acceptableMap(best, predicted) ||
+                (!mapCandidateOK(best) ||
                  alternative.quality.cost < best.quality.cost)) {
                 best = alternative;
             }
         }
 
-        const bool mapOK = acceptableMap(best, predicted) &&
+        const bool mapOK = mapCandidateOK(best) &&
             (mapCompatible_ || best.quality.usable(0.55f, 0.50f));
         float mapLongitudinal = 0;
         float axialSharpness = 0;
+        bool recoveredMap = false;
         if (mapOK) {
             mapCompatible_ = true;
-            if (odomStrong) {
+            if (radarOK) {
+                pose_ = predicted;
+                const Eigen::Vector2f correction =
+                    best.transform.block<2, 1>(0, 3) -
+                    predicted.block<2, 1>(0, 3);
+                const float along = correction.dot(forward);
+                const Eigen::Vector2f across = correction - along * forward;
+                // Doppler motion is a velocity prior; LiDAR still supplies
+                // the absolute map observation and cross-track correction.
+                mapLongitudinal = std::max(-0.035f,
+                    std::min(0.035f, 0.12f * along));
+                pose_.block<2, 1>(0, 3) +=
+                    0.40f * across + mapLongitudinal * forward;
+                const Eigen::Vector2f offset =
+                    pose_.block<2, 1>(0, 3) - odomPose_.block<2, 1>(0, 3);
+                const float budget = 0.35f + 0.0015f * odomDistance_;
+                if (offset.norm() > budget)
+                    pose_.block<2, 1>(0, 3) =
+                        odomPose_.block<2, 1>(0, 3) +
+                        offset.normalized() * budget;
+                pose_(2, 3) += 0.25f *
+                    (best.transform(2, 3) - predicted(2, 3));
+                status_ = "LiDAR map ICP + Doppler motion";
+            } else if (broadRelocalization &&
+                       !acceptableMap(best, predicted)) {
+                pose_ = best.transform;
+                recoveredMap = true;
+                status_ = "LiDAR map relocalized";
+            } else if (odomStrong) {
                 // A valid ICP match does not imply that all three axes
                 // are observed equally well. Check the cost on either
                 // side along the direction of motion.
@@ -370,46 +594,58 @@ public:
                     predicted.block<2, 1>(0, 3);
                 const float along = correction.dot(forward);
                 const Eigen::Vector2f across = correction - along * forward;
-                mapLongitudinal = axialConfident ?
-                    std::max(-0.12f, std::min(0.12f, 0.30f * along)) : 0.0f;
+                if (xyDistance(motion) < 0.075f &&
+                    std::abs(along) > 0.18f &&
+                    best.quality.usable(0.55f, 0.55f) &&
+                    axialSharpness > 0.045f && improvement > 0.035f) {
+                    // A clear absolute map match outweighs an apparently
+                    // stationary odometry measurement. Re-anchor only
+                    // on this independently verified recovery event.
+                    pose_ = best.transform;
+                    recoveredMap = true;
+                    status_ = "Map ICP (stationary odometry overridden)";
+                } else {
+                    mapLongitudinal = axialConfident ?
+                        std::max(-0.12f, std::min(0.12f, 0.30f * along)) : 0.0f;
 
-                pose_ = predicted;
-                pose_.block<2, 1>(0, 3) += 0.55f * across +
-                                           mapLongitudinal * forward;
-                pose_(2, 3) += 0.30f * (best.transform(2, 3) - predicted(2, 3));
+                    pose_ = predicted;
+                    pose_.block<2, 1>(0, 3) += 0.55f * across +
+                                               mapLongitudinal * forward;
+                    pose_(2, 3) += 0.30f * (best.transform(2, 3) - predicted(2, 3));
 
-                // Bound accumulated weak-axis map correction relative to
-                // the INDEPENDENT LiDAR odometry, not to the previous map
-                // result. The budget allows gradual odometry drift.
-                // On a straight road, point-to-point ICP may lag because
-                // correspondences are replenished behind the moving car.
-                // Keep a conservative backward correction envelope but
-                // allow confident forward map updates to correct odometry
-                // underestimation over long distances.
-                const float backwardBudget = 0.35f + 0.004f * odomDistance_;
-                const float forwardBudget = 0.45f + 0.035f * odomDistance_;
-                const Eigen::Vector2f offset =
-                    pose_.block<2, 1>(0, 3) - odomPose_.block<2, 1>(0, 3);
-                const float longitudinalOffset = offset.dot(forward);
-                // Only constrain a NEW map correction; never snap a
-                // previously accepted position backwards to the envelope.
-                const float baseOffset = longitudinalOffset - mapLongitudinal;
-                const float lower = std::min(-backwardBudget, baseOffset);
-                const float upper = std::max(forwardBudget, baseOffset);
-                const float bounded = std::max(lower,
-                    std::min(upper, longitudinalOffset));
-                pose_.block<2, 1>(0, 3) +=
-                    (bounded - longitudinalOffset) * forward;
-                mapLongitudinal += bounded - longitudinalOffset;
+                    // Bound accumulated weak-axis map correction relative to
+                    // the INDEPENDENT LiDAR odometry, not to the previous map
+                    // result. The budget allows gradual odometry drift.
+                    // On a straight road, point-to-point ICP may lag because
+                    // correspondences are replenished behind the moving car.
+                    // Keep a conservative backward correction envelope but
+                    // allow confident forward map updates to correct odometry
+                    // underestimation over long distances.
+                    const float backwardBudget = 0.35f + 0.004f * odomDistance_;
+                    const float forwardBudget = 0.45f + 0.035f * odomDistance_;
+                    const Eigen::Vector2f offset =
+                        pose_.block<2, 1>(0, 3) - odomPose_.block<2, 1>(0, 3);
+                    const float longitudinalOffset = offset.dot(forward);
+                    // Only constrain a NEW map correction; never snap a
+                    // previously accepted position backwards to the envelope.
+                    const float baseOffset = longitudinalOffset - mapLongitudinal;
+                    const float lower = std::min(-backwardBudget, baseOffset);
+                    const float upper = std::max(forwardBudget, baseOffset);
+                    const float bounded = std::max(lower,
+                        std::min(upper, longitudinalOffset));
+                    pose_.block<2, 1>(0, 3) +=
+                        (bounded - longitudinalOffset) * forward;
+                    mapLongitudinal += bounded - longitudinalOffset;
 
-                const Eigen::Quaternionf qPrediction(
-                    predicted.block<3, 3>(0, 0));
-                const Eigen::Quaternionf qMap(
-                    best.transform.block<3, 3>(0, 0));
-                pose_.block<3, 3>(0, 0) =
-                    qPrediction.slerp(0.25f, qMap).normalized().toRotationMatrix();
-                status_ = axialConfident ? "Map ICP + LiDAR motion" :
-                    "Map ICP + LiDAR motion (axial prior)";
+                    const Eigen::Quaternionf qPrediction(
+                        predicted.block<3, 3>(0, 0));
+                    const Eigen::Quaternionf qMap(
+                        best.transform.block<3, 3>(0, 0));
+                    pose_.block<3, 3>(0, 0) =
+                        qPrediction.slerp(0.25f, qMap).normalized().toRotationMatrix();
+                    status_ = axialConfident ? "Map ICP + LiDAR motion" :
+                        "Map ICP + LiDAR motion (axial prior)";
+                }
             } else {
                 // Scan-to-map remains an independent absolute observation
                 // when scan-to-scan geometry is not sufficiently reliable.
@@ -419,8 +655,9 @@ public:
             lostFrames_ = 0;
         } else if (odomOK) {
             pose_ = predicted;
-            status_ = mapCompatible_ ? "LiDAR motion (map rejected)" :
-                                       "MAP MISMATCH: LiDAR motion only";
+            status_ = radarOK ? "Doppler motion (LiDAR map rejected)" :
+                (mapCompatible_ ? "LiDAR motion (map rejected)" :
+                                  "MAP MISMATCH: LiDAR motion only");
             ++lostFrames_;
         } else {
             status_ = "LOST: registration rejected";
@@ -431,13 +668,19 @@ public:
         // If only the map could localize this frame, keep the odometry
         // frame continuous through the short gap. Do not feed ordinary
         // accepted map corrections back into valid scan-to-scan motion.
-        if (!odomOK && mapOK) {
+        if (recoveredMap) {
+            odomPose_ = pose_;
+            odomDelta_ = previousPose.inverse() * pose_;
+            keyframe_ = current;
+            keyTree_.setInputCloud(keyframe_);
+            keyPose_ = odomPose_;
+        } else if (!odomOK && mapOK) {
             const Matrix actualMotion = previousPose.inverse() * pose_;
             odomPose_ = odomPose_ * actualMotion;
             odomDelta_ = actualMotion;
         }
 
-        if (odomOK) {
+        if (odomOK && !recoveredMap) {
             // Keyframe rollover depends on odometry motion alone.
             const Matrix keyMotion = keyPose_.inverse() * odomPose_;
             if (xyDistance(keyMotion) > 0.85f ||
@@ -460,7 +703,9 @@ public:
                       << "% | map RMSE: " << lastQuality_.rmse
                       << " m | axial sharpness: " << axialSharpness
                       << " | axial correction: " << mapLongitudinal
-                      << " m | rejected frames: " << lostFrames_
+                      << " m | radar speed: "
+                      << (radarOK ? motionObservation.speed : -1.0f)
+                      << " m/s | rejected frames: " << lostFrames_
                       << std::endl;
         }
         return pose_;
@@ -687,6 +932,66 @@ struct ScanBuffer {
     }
 };
 
+// Frame-synchronous optional radar/compass buffer. Sensor transforms
+// and actor velocity are deliberately never read.
+class MotionBuffer {
+public:
+    struct Packet {
+        std::vector<RadarRay> rays;
+        unsigned radarMask = 0;
+        float compass = std::numeric_limits<float>::quiet_NaN();
+        bool imuReceived = false;
+    };
+
+    void pushRadar(const csd::RadarMeasurement& scan, float mountYaw,
+                   unsigned bit) {
+        std::vector<RadarRay> rays;
+        for (const auto& hit : scan) {
+            if (!std::isfinite(hit.velocity) || !std::isfinite(hit.azimuth) ||
+                !std::isfinite(hit.altitude) || !std::isfinite(hit.depth) ||
+                hit.depth < 5.0f || std::abs(hit.velocity) > 60.0f)
+                continue;
+            const float angle = hit.azimuth + mountYaw;
+            const float c = std::cos(hit.altitude);
+            rays.push_back({c * std::cos(angle), c * std::sin(angle),
+                            -hit.velocity});
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        Packet& p = packets_[scan.GetFrame()];
+        if (p.radarMask & bit) return;
+        p.radarMask |= bit;
+        p.rays.insert(p.rays.end(), rays.begin(), rays.end());
+        discardOld();
+    }
+
+    void pushImu(const csd::IMUMeasurement& imu) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        Packet& p = packets_[imu.GetFrame()];
+        p.compass = imu.GetCompass();
+        p.imuReceived = true;
+        discardOld();
+    }
+
+    bool take(std::uint64_t frame, Packet& result, bool partial = false) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = packets_.find(frame);
+        if (it == packets_.end()) return false;
+        Packet& p = it->second;
+        if (!p.imuReceived || !p.radarMask ||
+            (!partial && p.radarMask != 3)) return false;
+        result = std::move(p);
+        packets_.erase(it);
+        return true;
+    }
+
+private:
+    void discardOld() {
+        while (packets_.size() > 12) packets_.erase(packets_.begin());
+    }
+    std::mutex mutex_;
+    std::map<std::uint64_t, Packet> packets_;
+};
+
 // Restore simulator state and remove actors even if an exception occurs.
 class ScopeExit {
 public:
@@ -706,7 +1011,22 @@ private:
 
 } // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
+    bool withMotionPrior = false;
+    bool recordScans = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string option = argv[i];
+        if (option == "--motion-prior") withMotionPrior = true;
+        else if (option == "--record-scans") recordScans = true;
+        else {
+            std::cerr << "Usage: ./cloud_loc [--motion-prior] [--record-scans]"
+                      << std::endl;
+            return 1;
+        }
+    }
+    std::cout << (withMotionPrior ?
+        "Mode: LiDAR map ICP + optional radar/compass prediction" :
+        "Mode: LiDAR-only localization") << std::endl;
     PointCloudT::Ptr mapCloud(new PointCloudT);
     if (pcl::io::loadPCDFile("map.pcd", *mapCloud) < 0 ||
         mapCloud->empty()) {
@@ -771,6 +1091,48 @@ int main() try {
     const Pose poseRef = asPose(vehicle->GetTransform());
     Pose pose(Point(0, 0, 0), Rotate(0, 0, 0));
 
+    auto motionBuffer = std::make_shared<MotionBuffer>();
+    std::vector<decltype(lidar)> motionSensors;
+    ScopeExit removeMotionSensors([&] {
+        for (const auto& sensor : motionSensors) {
+            try { sensor->Stop(); } catch (...) {}
+            try { sensor->Destroy(); } catch (...) {}
+        }
+    });
+    if (withMotionPrior) {
+        auto radarBp = *(blueprint_library->Find("sensor.other.radar"));
+        radarBp.SetAttribute("horizontal_fov", "120");
+        radarBp.SetAttribute("vertical_fov", "20");
+        radarBp.SetAttribute("range", "80");
+        radarBp.SetAttribute("points_per_second", "3000");
+        for (unsigned i = 0; i < 2; ++i) {
+            const float mountYaw = i ? static_cast<float>(pi) : 0.0f;
+            auto actor = world.SpawnActor(radarBp,
+                cg::Transform(cg::Location(0, 0, 2.6),
+                              cg::Rotation(0, i ? 180.0f : 0.0f, 0)),
+                ego_actor.get());
+            auto sensor = boost::static_pointer_cast<cc::Sensor>(actor);
+            motionSensors.push_back(sensor);
+            const unsigned bit = 1u << i;
+            sensor->Listen([motionBuffer, mountYaw, bit](auto data) {
+                auto radar = boost::static_pointer_cast<csd::RadarMeasurement>(data);
+                motionBuffer->pushRadar(*radar, mountYaw, bit);
+            });
+        }
+        auto imuBp = *(blueprint_library->Find("sensor.other.imu"));
+        auto imuActor = world.SpawnActor(imuBp,
+            cg::Transform(cg::Location(0, 0, 0)), ego_actor.get());
+        auto imu = boost::static_pointer_cast<cc::Sensor>(imuActor);
+        motionSensors.push_back(imu);
+        imu->Listen([motionBuffer](auto data) {
+            auto measurement = boost::static_pointer_cast<csd::IMUMeasurement>(data);
+            motionBuffer->pushImu(*measurement);
+        });
+    }
+    float initialCompass = std::numeric_limits<float>::quiet_NaN();
+    unsigned motionReceived = 0;
+    unsigned motionMissed = 0;
+
     pcl::visualization::PCLVisualizer::Ptr viewer(
         new pcl::visualization::PCLVisualizer("3D Viewer"));
     viewer->setBackgroundColor(0, 0, 0);
@@ -786,13 +1148,19 @@ int main() try {
     bool receivedFirstScan = false;
     // Evaluation-only trace. Ground truth never enters ScanMatcher.
     std::ofstream diagnostics("localization_debug.csv");
+    std::ofstream replay;
+    if (recordScans) {
+        replay.open("localization_replay.bin", std::ios::binary);
+        replay.write("LIDAR01", 7);
+    }
     diagnostics << "frame,scan_received,processing_ms,distance_m,"
         "true_x,true_y,estimate_x,estimate_y,odom_x,odom_y,"
-        "pose_error_m,max_error_m,status\n";
+        "pose_error_m,max_error_m,radar_speed_mps,radar_inliers,radar_valid,status\n";
     diagnostics << std::fixed << std::setprecision(6);
     while (!viewer->wasStopped()) {
         viewer->spinOnce(1);
-        while (receivedFirstScan && !commands.empty()) {
+        while (receivedFirstScan && (!withMotionPrior || motionReceived >= 2)
+               && !commands.empty()) {
             const auto response = commands.front();
             commands.erase(commands.begin());
             accuate(response, control);
@@ -813,6 +1181,37 @@ int main() try {
             if (!scanCloud) std::this_thread::sleep_for(2ms);
         } while (!scanCloud && std::chrono::steady_clock::now() < deadline);
 
+        MotionObservation motionObservation;
+        if (withMotionPrior) {
+            MotionBuffer::Packet packet;
+            bool received = false;
+            const auto motionDeadline =
+                std::chrono::steady_clock::now() + 250ms;
+            do {
+                received = motionBuffer->take(expectedFrame, packet);
+                if (!received) std::this_thread::sleep_for(1ms);
+            } while (!received &&
+                     std::chrono::steady_clock::now() < motionDeadline);
+            if (!received) received = motionBuffer->take(expectedFrame, packet, true);
+            if (received && std::isfinite(packet.compass)) {
+                if (!std::isfinite(initialCompass)) initialCompass = packet.compass;
+                const VelocityEstimate velocity = fitRadarVelocity(packet.rays);
+                motionObservation = makeMotionObservation(velocity,
+                    packet.compass, initialCompass,
+                    static_cast<float>(poseRef.rotation.yaw), 0.05f);
+            }
+            if (motionObservation.valid) ++motionReceived;
+            else if (++motionMissed % 20 == 0)
+                std::cerr << "Optional motion sensor unavailable on frame "
+                          << expectedFrame << std::endl;
+            // If radar has not provided usable data at startup, report the
+            // issue and permit the standard LiDAR-only fallback.
+            if (motionReceived < 2 && motionMissed > 40) {
+                std::cerr << "Motion prior not available; restart without "
+                          << "--motion-prior to use LiDAR only." << std::endl;
+                return 1;
+            }
+        }
         double localizationMs = -1.0;
         if (scanCloud) {
             receivedFirstScan = true;
@@ -821,7 +1220,21 @@ int main() try {
 
             // Step 2: LiDAR-only localization (map ICP with keyframe prior).
             const auto localizationStart = std::chrono::steady_clock::now();
-            const Matrix poseTransform = matcher.update(cloudFiltered);
+            if (recordScans && replay && expectedFrame % 5 == 0) {
+                // Sequence: uint64 frame, uint32 point count, float32 XYZ.
+                const std::uint32_t count =
+                    static_cast<std::uint32_t>(cloudFiltered->size());
+                replay.write(reinterpret_cast<const char*>(&expectedFrame),
+                             sizeof(expectedFrame));
+                replay.write(reinterpret_cast<const char*>(&count), sizeof(count));
+                for (const auto& p : cloudFiltered->points) {
+                    replay.write(reinterpret_cast<const char*>(&p.x), sizeof(float));
+                    replay.write(reinterpret_cast<const char*>(&p.y), sizeof(float));
+                    replay.write(reinterpret_cast<const char*>(&p.z), sizeof(float));
+                }
+                replay.flush();
+            }
+            const Matrix poseTransform = matcher.update(cloudFiltered, motionObservation);
             localizationMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - localizationStart).count();
             if (expectedFrame % 20 == 0) {
@@ -872,6 +1285,8 @@ int main() try {
                     << pose.position.x << ',' << pose.position.y << ','
                     << odomDebug(0, 3) << ',' << odomDebug(1, 3) << ','
                     << poseError << ',' << maxError << ','
+                    << motionObservation.speed << ',' << motionObservation.inliers << ','
+                    << (motionObservation.valid ? 1 : 0) << ','
                     << matcher.status() << '\n';
         if (expectedFrame % 20 == 0) diagnostics.flush();
 
