@@ -4,6 +4,7 @@
 #include <carla/client/Map.h>
 #include <carla/client/Sensor.h>
 #include <carla/client/Vehicle.h>
+#include <carla/rpc/EpisodeSettings.h>
 #include <carla/geom/Location.h>
 #include <carla/geom/Transform.h>
 #include <carla/sensor/data/LidarMeasurement.h>
@@ -153,6 +154,9 @@ public:
             // The map's origin is the known initial pose in this exercise.
             // Do not allow a first-scan global ICP jump to overwrite it.
             previousScan_ = scan;
+            pcl::io::savePCDFileASCII("initial_scan.pcd", *scan);
+            std::cout << "Saved initial_scan.pcd (" << scan->size()
+                      << " points)" << std::endl;
             const Quality initial = measure(scan, mapTree_, pose_, 0.9f);
             std::cout << "Initial map overlap: " << initial.overlap * 100.0f
                       << "%, RMSE: " << initial.rmse << " m" << std::endl;
@@ -331,7 +335,6 @@ Pose asPose(const cg::Transform& t) {
 struct ScanBuffer {
     std::mutex mutex;
     std::atomic<bool> ready{false};
-    PointCloudT pending;
     PointCloudT::Ptr completed;
 
     void push(const csd::LidarMeasurement& scan) {
@@ -339,15 +342,17 @@ struct ScanBuffer {
         if (ready.load()) {
             return;
         }
+        // One full revolution per measurement in synchronous mode.
+        // Do not concatenate scans taken at different vehicle poses.
+        PointCloudT::Ptr frame(new PointCloudT);
         for (const auto& d : scan) {
             const float r2 = d.x * d.x + d.y * d.y + d.z * d.z;
             if (std::isfinite(r2) && r2 > 8.0f) {
-                pending.push_back(PointT(d.x, d.y, d.z));
+                frame->push_back(PointT(d.x, d.y, d.z));
             }
         }
-        if (pending.size() > 5000) {
-            completed.reset(new PointCloudT(pending));
-            pending.clear();
+        if (frame->size() >= 100) {
+            completed = frame;
             ready.store(true);
         }
     }
@@ -383,22 +388,36 @@ int main() {
     ScanMatcher matcher(registrationMap);
 
     auto client = cc::Client("localhost", 2000);
-    client.SetTimeout(2s);
+    client.SetTimeout(10s);
     auto world = client.GetWorld();
     auto blueprint_library = world.GetBlueprintLibrary();
     auto vehicles = blueprint_library->Filter("vehicle");
     auto map = world.GetMap();
     std::cout << "CARLA map: " << map->GetName() << std::endl;
     auto transform = map->GetRecommendedSpawnPoints()[1];
+    std::cout << "Spawn point: x=" << transform.location.x
+              << ", y=" << transform.location.y
+              << ", z=" << transform.location.z
+              << ", yaw=" << transform.rotation.yaw << std::endl;
     auto ego_actor = world.SpawnActor((*vehicles)[12], transform);
     auto vehicle = boost::static_pointer_cast<cc::Vehicle>(ego_actor);
+
+    // Use a fixed 0.05 s simulation step so a 20 Hz LiDAR completes
+    // a full 360-degree rotation at every simulation step.
+    const auto originalSettings = world.GetSettings();
+    auto settings = originalSettings;
+    settings.synchronous_mode = true;
+    settings.fixed_delta_seconds = 0.05;
+    world.ApplySettings(settings);
+    std::cout << "Synchronous simulation: 20 Hz, full LiDAR revolutions"
+              << std::endl;
 
     auto lidar_bp = *(blueprint_library->Find("sensor.lidar.ray_cast"));
     lidar_bp.SetAttribute("upper_fov", "15");
     lidar_bp.SetAttribute("lower_fov", "-25");
     lidar_bp.SetAttribute("channels", "32");
     lidar_bp.SetAttribute("range", "30");
-    lidar_bp.SetAttribute("rotation_frequency", "60");
+    lidar_bp.SetAttribute("rotation_frequency", "20");
     lidar_bp.SetAttribute("points_per_second", "500000");
     const auto lidar_transform = cg::Transform(cg::Location(-0.5, 0, 1.8));
     auto lidar_actor = world.SpawnActor(lidar_bp, lidar_transform, ego_actor.get());
@@ -437,8 +456,14 @@ int main() {
             refresh_view = false;
         }
         if (!buffer.ready.load()) {
-            world.Tick(1s);
-            std::this_thread::sleep_for(10ms);
+            world.Tick(5s);
+            // Allow the sensor callback to deliver this frame before the
+            // next simulation tick. The server is paused during matching.
+            const auto deadline = std::chrono::steady_clock::now() + 500ms;
+            while (!buffer.ready.load() &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(2ms);
+            }
             continue;
         }
 
@@ -501,5 +526,6 @@ int main() {
     lidar->Stop();
     lidar_actor->Destroy();
     ego_actor->Destroy();
+    world.ApplySettings(originalSettings);
     return 0;
 }
