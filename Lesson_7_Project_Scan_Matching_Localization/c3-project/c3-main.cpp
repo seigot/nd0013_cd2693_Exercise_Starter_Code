@@ -13,17 +13,22 @@
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
 #include <pcl/kdtree/kdtree_flann.h>
-#include <pcl/registration/icp.h>
+#include <Eigen/SVD>
+#include <Eigen/LU>
 #include <pcl/visualization/pcl_visualizer.h>
 #include "helper.h"
 
 #include <algorithm>
-#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <utility>
+#include <exception>
 #include <chrono>
 #include <cmath>
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -35,21 +40,45 @@ using namespace std::chrono_literals;
 
 namespace {
 
+// Localization parameters. The map is an approximately level road corridor.
 constexpr float kVoxelSize = 0.30f;
-constexpr float kStationaryDistance = 0.06f;
-constexpr float kStationaryYaw = 0.006f;
-constexpr float kMapCorrectionLimit = 0.65f;
-constexpr float kMapYawCorrectionLimit = 0.10f;
-
+constexpr float kGroundClearance = 0.45f;
+constexpr float kScoreRadius = 1.2f;
 using Matrix = Eigen::Matrix4f;
 
 PointCloudT::Ptr voxelFilter(const PointCloudT::ConstPtr& input) {
     PointCloudT::Ptr output(new PointCloudT);
-    pcl::VoxelGrid<PointT> voxel;
-    voxel.setInputCloud(input);
-    voxel.setLeafSize(kVoxelSize, kVoxelSize, kVoxelSize);
-    voxel.filter(*output);
+    pcl::VoxelGrid<PointT> filter;
+    filter.setInputCloud(input);
+    filter.setLeafSize(kVoxelSize, kVoxelSize, kVoxelSize);
+    filter.filter(*output);
     return output;
+}
+
+// Ground returns from a spinning sensor are not fixed landmarks: their
+// concentric sampling pattern can stay nearly unchanged as the car moves.
+// Use above-ground points for registration, but keep all points for display.
+PointCloudT::Ptr landmarks(const PointCloudT::ConstPtr& cloud) {
+    PointCloudT::Ptr result(new PointCloudT);
+    if (cloud->empty()) return result;
+    std::vector<float> heights;
+    heights.reserve(cloud->size());
+    for (const auto& p : cloud->points) {
+        if (std::isfinite(p.z)) heights.push_back(p.z);
+    }
+    if (heights.empty()) return result;
+    const std::size_t q = heights.size() / 10;
+    std::nth_element(heights.begin(), heights.begin() + q, heights.end());
+    const float floor = heights[q];
+    for (const auto& p : cloud->points) {
+        if (std::isfinite(p.x) && std::isfinite(p.y) &&
+            std::isfinite(p.z) && p.z > floor + kGroundClearance) {
+            result->push_back(p);
+        }
+    }
+    // In the rare case of too few features, use the complete measurement.
+    if (result->size() < 100) *result = *cloud;
+    return result;
 }
 
 float yawOf(const Matrix& t) {
@@ -60,213 +89,388 @@ float xyDistance(const Matrix& t) {
     return std::hypot(t(0, 3), t(1, 3));
 }
 
-// The provided road is approximately planar. Match XYZ points, but
-// constrain the vehicle state to x, y and yaw to prevent tilt/height drift.
-Matrix planar(const Matrix& t) {
-    Matrix result = Matrix::Identity();
-    const float yaw = yawOf(t);
-    result(0, 0) = std::cos(yaw);
-    result(0, 1) = -std::sin(yaw);
-    result(1, 0) = std::sin(yaw);
-    result(1, 1) = std::cos(yaw);
-    result(0, 3) = t(0, 3);
-    result(1, 3) = t(1, 3);
-    return result;
+float rotationAngle(const Matrix& t) {
+    const float cosine = std::max(-1.0f, std::min(
+        1.0f, (t.block<3, 3>(0, 0).trace() - 1.0f) * 0.5f));
+    return std::acos(cosine);
+}
+
+Matrix yawTransform(float angle, float z = 0.0f) {
+    Matrix t = Matrix::Identity();
+    t(0, 0) = std::cos(angle);
+    t(0, 1) = -std::sin(angle);
+    t(1, 0) = std::sin(angle);
+    t(1, 1) = std::cos(angle);
+    t(2, 3) = z;
+    return t;
+}
+
+Eigen::Vector3f pointVector(const PointT& p) {
+    return Eigen::Vector3f(p.x, p.y, p.z);
 }
 
 struct Quality {
     float overlap = 0.0f;
     float rmse = std::numeric_limits<float>::infinity();
     float cost = std::numeric_limits<float>::infinity();
-
-    bool usable(float minOverlap, float maxRmse) const {
-        return overlap >= minOverlap && rmse <= maxRmse;
+    unsigned matches = 0;
+    bool usable(float minOverlap = 0.30f, float maxRmse = 0.70f) const {
+        return matches >= 40 && overlap >= minOverlap && rmse <= maxRmse;
     }
 };
 
-// Evaluate alignment independently of the ICP convergence flag.
-// Include unmatched samples in the cost, rather than rewarding solutions
-// that only match a very small subset of points.
-Quality measure(const PointCloudT::ConstPtr& source,
-                pcl::KdTreeFLANN<PointT>& targetTree,
-                const Matrix& t, float radius) {
-    Quality q;
-    if (source->empty() || !t.allFinite()) {
-        return q;
-    }
-    const float limit2 = radius * radius;
+using Tree = pcl::KdTreeFLANN<PointT>;
+
+// Clipped all-point objective: a low RMSE on only a few correspondences
+// is not sufficient. Unmatched samples are penalized too.
+Quality measure(const PointCloudT::ConstPtr& source, Tree& tree,
+                const Matrix& t, float radius = kScoreRadius) {
+    Quality result;
+    if (source->empty() || !t.allFinite()) return result;
+    const float radius2 = radius * radius;
     const std::size_t stride =
-        std::max<std::size_t>(1, source->size() / 1800);
+        std::max<std::size_t>(1, (source->size() + 1799) / 1800);
     std::vector<int> index(1);
-    std::vector<float> distance2(1);
-    std::size_t count = 0;
-    std::size_t inliers = 0;
-    double squaredError = 0.0;
-    double clippedError = 0.0;
+    std::vector<float> d2(1);
+    unsigned count = 0;
+    double clipped = 0.0, squared = 0.0;
     for (std::size_t i = 0; i < source->size(); i += stride) {
-        const PointT& p = source->points[i];
-        const Eigen::Vector4f v =
-            t * Eigen::Vector4f(p.x, p.y, p.z, 1.0f);
-        const PointT query(v.x(), v.y(), v.z());
+        const Eigen::Vector3f v = t.block<3, 3>(0, 0) *
+            pointVector(source->points[i]) + t.block<3, 1>(0, 3);
         ++count;
-        if (targetTree.nearestKSearch(query, 1, index, distance2) > 0 &&
-            distance2[0] <= limit2) {
-            ++inliers;
-            squaredError += distance2[0];
-            clippedError += distance2[0];
+        if (tree.nearestKSearch(PointT(v.x(), v.y(), v.z()), 1, index, d2) &&
+            d2[0] <= radius2) {
+            ++result.matches;
+            squared += d2[0];
+            clipped += d2[0];
         } else {
-            clippedError += limit2;
+            clipped += radius2;
         }
     }
-    q.overlap = static_cast<float>(inliers) / count;
-    q.cost = static_cast<float>(clippedError / count);
-    if (inliers != 0) {
-        q.rmse = static_cast<float>(std::sqrt(squaredError / inliers));
+    result.overlap = float(result.matches) / count;
+    result.cost = float(clipped / count);
+    if (result.matches)
+        result.rmse = float(std::sqrt(squared / result.matches));
+    return result;
+}
+
+struct Match {
+    Matrix transform = Matrix::Identity();
+    Quality quality;
+    bool valid = false;
+};
+
+// Robust 3D point-to-point ICP. The transformation maps SOURCE into
+// TARGET. Correspondences are searched in 3D; weighted SVD computes the
+// rigid 6-DOF increment. Huber weights suppress unreliable distant pairs.
+// Left multiplication is essential: Delta is expressed in TARGET axes.
+Match registerCloud(const PointCloudT::ConstPtr& source,
+                    const PointCloudT::ConstPtr& target, Tree& tree,
+                    const Matrix& guess, float coarseRadius = 2.0f,
+                    int coarseIterations = 18, int fineIterations = 18) {
+    Match result;
+    result.transform = guess;
+    if (source->size() < 40 || target->size() < 40 ||
+        !guess.allFinite()) return result;
+
+    Matrix t = guess;
+    const std::size_t stride =
+        std::max<std::size_t>(1, (source->size() + 3499) / 3500);
+    std::vector<int> index(1);
+    std::vector<float> distance2(1);
+
+    for (int stage = 0; stage < 2; ++stage) {
+        const float radius = stage == 0 ? coarseRadius : 0.90f;
+        const int limit = stage == 0 ? coarseIterations : fineIterations;
+        const float huber = 0.35f * radius;
+        for (int iter = 0; iter < limit; ++iter) {
+            // Accumulate weighted cross-covariance without storing pairs.
+            double sumW = 0.0;
+            Eigen::Vector3d sumA = Eigen::Vector3d::Zero();
+            Eigen::Vector3d sumB = Eigen::Vector3d::Zero();
+            Eigen::Matrix3d sumAB = Eigen::Matrix3d::Zero();
+            unsigned pairs = 0;
+            const Eigen::Matrix3f rotation = t.block<3, 3>(0, 0);
+            const Eigen::Vector3f translation = t.block<3, 1>(0, 3);
+            for (std::size_t i = 0; i < source->size(); i += stride) {
+                const Eigen::Vector3f a = rotation *
+                    pointVector(source->points[i]) + translation;
+                if (!tree.nearestKSearch(PointT(a.x(), a.y(), a.z()),
+                                         1, index, distance2) ||
+                    distance2[0] > radius * radius) continue;
+                const Eigen::Vector3f b = pointVector(target->points[index[0]]);
+                const double distance = std::sqrt(distance2[0]);
+                const double w = std::min(1.0, double(huber) /
+                    std::max(distance, 1e-6));
+                const Eigen::Vector3d ad = a.cast<double>();
+                const Eigen::Vector3d bd = b.cast<double>();
+                sumW += w;
+                sumA += w * ad;
+                sumB += w * bd;
+                sumAB += w * ad * bd.transpose();
+                ++pairs;
+            }
+            if (pairs < 40 || sumW < 1.0) break;
+
+            const Eigen::Vector3d centerA = sumA / sumW;
+            const Eigen::Vector3d centerB = sumB / sumW;
+            const Eigen::Matrix3d h =
+                sumAB - sumW * centerA * centerB.transpose();
+            Eigen::JacobiSVD<Eigen::Matrix3d> svd(
+                h, Eigen::ComputeFullU | Eigen::ComputeFullV);
+            if (svd.singularValues()(1) < 1e-6) break;
+            Eigen::Matrix3d v = svd.matrixV();
+            const Eigen::Matrix3d u = svd.matrixU();
+            if ((v * u.transpose()).determinant() < 0.0)
+                v.col(2) *= -1.0;
+            const Eigen::Matrix3d r = v * u.transpose();
+            const Eigen::Vector3d d = centerB - r * centerA;
+            Matrix delta = Matrix::Identity();
+            delta.block<3, 3>(0, 0) = r.cast<float>();
+            delta.block<3, 1>(0, 3) = d.cast<float>();
+            t = delta * t;
+            if (!t.allFinite()) return result;
+            if (d.norm() < 0.001 &&
+                (r - Eigen::Matrix3d::Identity()).norm() < 0.0005)
+                break;
+        }
     }
-    return q;
+    result.transform = t;
+    result.quality = measure(source, tree, t);
+    result.valid = t.allFinite() && result.quality.usable();
+    return result;
 }
 
-void configureICP(pcl::IterativeClosestPoint<PointT, PointT>& icp,
-                  float correspondence, int iterations) {
-    icp.setMaximumIterations(iterations);
-    icp.setMaxCorrespondenceDistance(correspondence);
-    icp.setTransformationEpsilon(1e-6);
-    icp.setEuclideanFitnessEpsilon(1e-5);
-}
-
+// The reference map was built with the LiDAR origin at the vehicle's
+// starting position. A fixed initial yaw/height correction is determined
+// ONLY from the first LiDAR scan; no runtime ground truth is used.
 class ScanMatcher {
 public:
     explicit ScanMatcher(const PointCloudT::ConstPtr& map)
-        : map_(map) {
+        : map_(landmarks(map)) {
         mapTree_.setInputCloud(map_);
-        mapICP_.setInputTarget(map_);
-        configureICP(mapICP_, 1.25f, 28);
-        configureICP(odomICP_, 1.8f, 35);
+        std::cout << "Registration map landmarks: " << map_->size()
+                  << std::endl;
     }
 
     Matrix update(const PointCloudT::ConstPtr& scan) {
         if (scan->size() < 100) {
-            status_ = "Too few LiDAR points";
+            status_ = "LOST: insufficient LiDAR returns";
             return pose_;
         }
-
-        if (!previousScan_) {
-            // The map's origin is the known initial pose in this exercise.
-            // Do not allow a first-scan global ICP jump to overwrite it.
-            previousScan_ = scan;
+        if (!initialized_) {
             pcl::io::savePCDFileASCII("initial_scan.pcd", *scan);
-            std::cout << "Saved initial_scan.pcd (" << scan->size()
-                      << " points)" << std::endl;
-            const Quality initial = measure(scan, mapTree_, pose_, 0.9f);
-            std::cout << "Initial map overlap: " << initial.overlap * 100.0f
-                      << "%, RMSE: " << initial.rmse << " m" << std::endl;
-            if (!initial.usable(0.35f, 0.65f)) {
-                std::cerr << "WARNING: Low initial scan/map agreement. "
-                             "Check CARLA town, spawn point and map.pcd."
-                          << std::endl;
-            }
-            status_ = "Initialized";
+            initialize(scan);
             return pose_;
         }
 
-        // Estimate motion from two LiDAR scans (current -> previous).
-        // This is an independent prior for map matching, not ground truth.
-        pcl::KdTreeFLANN<PointT> previousTree;
-        previousTree.setInputCloud(previousScan_);
-        odomICP_.setInputSource(scan);
-        odomICP_.setInputTarget(previousScan_);
-        PointCloudT aligned;
-        odomICP_.align(aligned, lastDelta_);
-
-        if (!odomICP_.hasConverged() ||
-            !odomICP_.getFinalTransformation().allFinite()) {
-            status_ = "Odometry not converged";
-            lastDelta_ = Matrix::Identity();
+        const PointCloudT::Ptr current = correctedLandmarks(scan);
+        if (current->size() < 40) {
+            status_ = "LOST: insufficient landmarks";
             return pose_;
         }
 
-        const Matrix delta = planar(odomICP_.getFinalTransformation());
-        const Quality odomQuality = measure(scan, previousTree, delta, 0.85f);
-        if (!odomQuality.usable(0.40f, 0.60f) ||
-            xyDistance(delta) > 3.0f || std::abs(yawOf(delta)) > 0.35f) {
-            status_ = "Odometry rejected";
-            lastDelta_ = Matrix::Identity();
-            return pose_;
-        }
+        // Prediction is derived only from previously estimated transforms.
+        // It is an initial guess, never a substitute for localization.
+        const Matrix predicted = pose_ * lastDelta_;
+        Matrix seed = predicted;
 
-        // If the scans indicate no motion, retain the initialized/last pose.
-        // Retain the reference scan too so real small motion can accumulate.
-        const Quality noMotion =
-            measure(scan, previousTree, Matrix::Identity(), 0.85f);
-        const bool weakMotion =
-            xyDistance(delta) < 0.15f && std::abs(yawOf(delta)) < 0.015f &&
-            noMotion.cost - odomQuality.cost < 0.003f;
-        if ((xyDistance(delta) < kStationaryDistance &&
-             std::abs(yawOf(delta)) < kStationaryYaw) || weakMotion) {
-            status_ = "Stationary (LiDAR)";
-            lastDelta_ = Matrix::Identity();
-            return pose_;
-        }
+        // Scan-to-keyframe ICP supplies a motion prior and a controlled
+        // fallback. A keyframe is not replaced at every frame, so tiny
+        // registration noise cannot be integrated continuously at rest.
+        const Matrix keyGuess = keyPose_.inverse() * predicted;
+        const Match odom = registerCloud(current, keyframe_, keyTree_,
+                                         keyGuess, 2.0f, 12, 12);
+        const Matrix odomPose = keyPose_ * odom.transform;
+        const bool odomOK = odom.valid && odom.quality.usable(0.40f, 0.60f) &&
+            xyDistance(pose_.inverse() * odomPose) <= 2.5f &&
+            rotationAngle(pose_.inverse() * odomPose) < 0.35f;
+        if (odomOK) seed = odomPose;
 
-        const Matrix predicted = planar(pose_ * delta);
-        const Quality before = measure(scan, mapTree_, predicted, 0.9f);
-        Matrix accepted = predicted;
-        status_ = "LiDAR odometry (map rejected)";
-
-        // Scan-to-map correction starts from the LiDAR motion prior.
-        mapICP_.setInputSource(scan);
-        mapICP_.align(aligned, predicted);
-        if (mapICP_.hasConverged() &&
-            mapICP_.getFinalTransformation().allFinite()) {
-            const Matrix candidate = planar(mapICP_.getFinalTransformation());
-            const Matrix correction = planar(predicted.inverse() * candidate);
-            const Quality after = measure(scan, mapTree_, candidate, 0.9f);
-
-            // Accept only small corrections with adequate overlap and
-            // improvement in the clipped point-to-map error.
-            if (after.usable(0.35f, 0.65f) &&
-                after.cost <= before.cost &&
-                xyDistance(correction) <= kMapCorrectionLimit &&
-                std::abs(yawOf(correction)) <= kMapYawCorrectionLimit) {
-                // Blend translation and yaw to limit residual map mismatch.
-                // All corrections come from LiDAR registration.
-                Matrix step = Matrix::Identity();
-                const float angle = 0.65f * yawOf(correction);
-                step(0, 0) = std::cos(angle);
-                step(0, 1) = -std::sin(angle);
-                step(1, 0) = std::sin(angle);
-                step(1, 1) = std::cos(angle);
-                step(0, 3) = 0.65f * correction(0, 3);
-                step(1, 3) = 0.65f * correction(1, 3);
-                accepted = planar(predicted * step);
-                status_ = "Scan-to-map ICP";
+        // PRIMARY algorithm: match CURRENT LiDAR directly against the
+        // immutable reference map every frame, even if odometry fails.
+        Match best = registerCloud(current, map_, mapTree_, seed);
+        if (!acceptableMap(best, seed)) {
+            const Match alternative = registerCloud(
+                current, map_, mapTree_, predicted, 3.0f, 24, 18);
+            if (acceptableMap(alternative, predicted) &&
+                (!acceptableMap(best, seed) ||
+                 alternative.quality.cost < best.quality.cost)) {
+                best = alternative;
+                seed = predicted;
             }
         }
 
-        pose_ = accepted;
-        previousScan_ = scan;
-        lastDelta_ = delta;
-        const Quality finalQuality = measure(scan, mapTree_, pose_, 0.9f);
-        if (++movingUpdates_ % 10 == 0) {
-            std::cout << status_ << " | map overlap: "
-                      << finalQuality.overlap * 100.0f
-                      << "% | map RMSE: " << finalQuality.rmse
-                      << " m" << std::endl;
+        const Matrix previousPose = pose_;
+        // A later, sufficiently good map observation may recover from an
+        // uncertain initial registration; do not permanently disable it.
+        const bool mapOK = acceptableMap(best, seed) &&
+            (mapCompatible_ || best.quality.usable(0.55f, 0.50f));
+        if (mapOK) {
+            mapCompatible_ = true;
+            pose_ = best.transform;
+            status_ = "Scan-to-map ICP";
+            lostFrames_ = 0;
+        } else if (odomOK) {
+            pose_ = odomPose;
+            status_ = mapCompatible_ ? "LiDAR keyframe (map rejected)" :
+                                       "MAP MISMATCH: LiDAR keyframe only";
+            ++lostFrames_;
+        } else {
+            status_ = "LOST: registration rejected";
+            ++lostFrames_;
+        }
+
+        if (status_ == "LOST: registration rejected") {
+            lastDelta_ = Matrix::Identity();
+        } else {
+            lastDelta_ = previousPose.inverse() * pose_;
+        }
+
+        // Replace the keyframe only after measurable accepted motion.
+        // A map update resets the anchor to the absolute map position.
+        const Matrix keyMotion = keyPose_.inverse() * pose_;
+        if (xyDistance(keyMotion) > 0.65f ||
+            rotationAngle(keyMotion) > 0.045f) {
+            if (status_ != "LOST: registration rejected") {
+                keyframe_ = current;
+                keyTree_.setInputCloud(keyframe_);
+                keyPose_ = pose_;
+            }
+        }
+
+        lastQuality_ = measure(current, mapTree_, pose_);
+        if (++updates_ % 10 == 0) {
+            std::cout << status_ << " | pose: "
+                      << pose_(0, 3) << ", " << pose_(1, 3)
+                      << " | map overlap: " << lastQuality_.overlap * 100.0f
+                      << "% | map RMSE: " << lastQuality_.rmse
+                      << " m | rejected frames: " << lostFrames_
+                      << std::endl;
         }
         return pose_;
     }
 
+    // Transform used for displaying raw sensor points. The estimated
+    // vehicle pose remains relative to the known starting position.
+    Matrix scanTransform() const { return pose_ * sensorCorrection_; }
     const std::string& status() const { return status_; }
+    void missingFrame() {
+        status_ = "LOST: LiDAR frame unavailable";
+        lastDelta_ = Matrix::Identity();
+        ++lostFrames_;
+    }
 
 private:
-    PointCloudT::ConstPtr map_;
-    PointCloudT::ConstPtr previousScan_;
-    pcl::KdTreeFLANN<PointT> mapTree_;
-    pcl::IterativeClosestPoint<PointT, PointT> mapICP_, odomICP_;
+    PointCloudT::Ptr correctedLandmarks(const PointCloudT::ConstPtr& scan) {
+        PointCloudT::Ptr corrected(new PointCloudT);
+        pcl::transformPointCloud(*scan, *corrected, sensorCorrection_);
+        return landmarks(corrected);
+    }
+
+    bool acceptableMap(const Match& match, const Matrix& prior) const {
+        if (!match.valid || !match.quality.usable(0.30f, 0.70f))
+            return false;
+        const Matrix change = prior.inverse() * match.transform;
+        // The 50 ms step makes multi-metre jumps implausible at the
+        // exercise's speeds. Use a generous recovery bound.
+        return xyDistance(change) <= 2.0f &&
+            std::abs(change(2, 3)) <= 1.0f &&
+            rotationAngle(change) <= 0.35f &&
+            std::abs(match.transform(2, 0)) < 0.30f &&
+            std::abs(match.transform(2, 1)) < 0.30f;
+    }
+
+    void initialize(const PointCloudT::ConstPtr& scan) {
+        const PointCloudT::Ptr raw = landmarks(scan);
+        Quality identity = measure(raw, mapTree_, Matrix::Identity());
+        std::cout << "Initial identity overlap: " << identity.overlap * 100.0f
+                  << "%, RMSE: " << identity.rmse << " m" << std::endl;
+
+        // Normally the identity is correct. Only investigate a different
+        // initial sensor yaw/height if the starting scan disagrees.
+        sensorCorrection_ = Matrix::Identity();
+        Quality best = identity;
+        if (!identity.usable(0.40f, 0.65f)) {
+            const float degrees = static_cast<float>(pi / 180.0);
+            // Check both handedness conventions only when the normal
+            // convention fails. The map and vehicle pose remain unchanged.
+            for (int flip = 0; flip <= 1; ++flip) {
+                for (int angle = -180; angle < 180; angle += 10) {
+                    for (int zi = -2; zi <= 2; ++zi) {
+                        Matrix candidate = yawTransform(
+                            angle * degrees, zi * 0.25f);
+                        if (flip) candidate.block<3, 1>(0, 1) *= -1.0f;
+                        const Quality quality = measure(raw, mapTree_, candidate);
+                        if (quality.cost < best.cost) {
+                            best = quality;
+                            sensorCorrection_ = candidate;
+                        }
+                    }
+                }
+            }
+            // Refine around the best coarse yaw without moving the known
+            // initial vehicle position away from the map origin.
+            const Matrix coarse = sensorCorrection_;
+            for (int da = -6; da <= 6; da += 2) {
+                for (int dz = -2; dz <= 2; ++dz) {
+                    Matrix candidate = yawTransform(
+                        yawOf(coarse) + da * degrees,
+                        coarse(2, 3) + dz * 0.10f);
+                    if (coarse.block<3, 3>(0, 0).determinant() < 0.0f)
+                        candidate.block<3, 1>(0, 1) *= -1.0f;
+                    const Quality quality = measure(raw, mapTree_, candidate);
+                    if (quality.cost < best.cost) {
+                        best = quality;
+                        sensorCorrection_ = candidate;
+                    }
+                }
+            }
+            // Do not adopt a spurious rotation if none aligns the map.
+            if (!best.usable(0.30f, 0.70f) ||
+                best.cost > identity.cost * 0.90f) {
+                sensorCorrection_ = Matrix::Identity();
+                best = identity;
+            }
+        }
+
+        keyframe_ = correctedLandmarks(scan);
+        keyTree_.setInputCloud(keyframe_);
+        keyPose_ = Matrix::Identity();
+        pose_ = Matrix::Identity();
+        lastDelta_ = Matrix::Identity();
+        lastQuality_ = measure(keyframe_, mapTree_, pose_);
+        mapCompatible_ = lastQuality_.usable(0.30f, 0.70f);
+        initialized_ = true;
+        std::cout << "Initial map overlap: " << lastQuality_.overlap * 100.0f
+                  << "% | RMSE: " << lastQuality_.rmse
+                  << " m | yaw correction: "
+                  << yawOf(sensorCorrection_) * 180.0 / pi
+                  << " deg | z correction: " << sensorCorrection_(2, 3)
+                  << " m | mirrored Y: "
+                  << (sensorCorrection_.block<3, 3>(0, 0).determinant() < 0.0f)
+                  << std::endl;
+        if (!mapCompatible_) {
+            std::cerr << "ERROR: initial scan does not match map.pcd. "
+                      << "Check CARLA build, town, spawn and initial_scan.pcd."
+                      << std::endl;
+            status_ = "MAP MISMATCH: initial scan rejected";
+        } else {
+            status_ = "Map initialized";
+        }
+    }
+
+    PointCloudT::ConstPtr map_, keyframe_;
+    Tree mapTree_, keyTree_;
     Matrix pose_ = Matrix::Identity();
+    Matrix keyPose_ = Matrix::Identity();
+    Matrix sensorCorrection_ = Matrix::Identity();
     Matrix lastDelta_ = Matrix::Identity();
+    Quality lastQuality_;
+    bool initialized_ = false;
+    bool mapCompatible_ = false;
+    unsigned updates_ = 0, lostFrames_ = 0;
     std::string status_ = "Waiting for LiDAR";
-    unsigned movingUpdates_ = 0;
 };
 
 cc::Vehicle::Control control;
@@ -331,19 +535,13 @@ Pose asPose(const cg::Transform& t) {
                        t.rotation.roll * pi / 180));
 }
 
-// Serialize access to the scan published by CARLA's sensor callback.
+// Never mix points from different frames or evaluate a stale scan.
 struct ScanBuffer {
     std::mutex mutex;
-    std::atomic<bool> ready{false};
+    std::uint64_t frameId = 0;
     PointCloudT::Ptr completed;
 
     void push(const csd::LidarMeasurement& scan) {
-        std::lock_guard<std::mutex> guard(mutex);
-        if (ready.load()) {
-            return;
-        }
-        // One full revolution per measurement in synchronous mode.
-        // Do not concatenate scans taken at different vehicle poses.
         PointCloudT::Ptr frame(new PointCloudT);
         for (const auto& d : scan) {
             const float r2 = d.x * d.x + d.y * d.y + d.z * d.z;
@@ -351,26 +549,44 @@ struct ScanBuffer {
                 frame->push_back(PointT(d.x, d.y, d.z));
             }
         }
-        if (frame->size() >= 100) {
+        if (frame->size() < 100) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!completed || scan.GetFrame() >= frameId) {
+            frameId = scan.GetFrame();
             completed = frame;
-            ready.store(true);
         }
     }
 
-    PointCloudT::Ptr get() {
-        std::lock_guard<std::mutex> guard(mutex);
-        return completed;
+    PointCloudT::Ptr take(std::uint64_t expected) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (completed && frameId < expected) completed.reset();
+        if (!completed || frameId != expected) return PointCloudT::Ptr();
+        PointCloudT::Ptr result = completed;
+        completed.reset();
+        return result;
     }
+};
 
-    void resume() {
-        std::lock_guard<std::mutex> guard(mutex);
-        ready.store(false);
+// Restore simulator state and remove actors even if an exception occurs.
+class ScopeExit {
+public:
+    explicit ScopeExit(std::function<void()> fn) : action_(std::move(fn)) {}
+    ~ScopeExit() noexcept {
+        try { action_(); }
+        catch (const std::exception& e) {
+            std::cerr << "Cleanup warning: " << e.what() << std::endl;
+        }
+        catch (...) { std::cerr << "Cleanup warning" << std::endl; }
     }
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+private:
+    std::function<void()> action_;
 };
 
 } // namespace
 
-int main() {
+int main() try {
     PointCloudT::Ptr mapCloud(new PointCloudT);
     if (pcl::io::loadPCDFile("map.pcd", *mapCloud) < 0 ||
         mapCloud->empty()) {
@@ -400,11 +616,13 @@ int main() {
               << ", z=" << transform.location.z
               << ", yaw=" << transform.rotation.yaw << std::endl;
     auto ego_actor = world.SpawnActor((*vehicles)[12], transform);
+    ScopeExit removeVehicle([&] { ego_actor->Destroy(); });
     auto vehicle = boost::static_pointer_cast<cc::Vehicle>(ego_actor);
 
     // Use a fixed 0.05 s simulation step so a 20 Hz LiDAR completes
     // a full 360-degree rotation at every simulation step.
     const auto originalSettings = world.GetSettings();
+    ScopeExit restoreSettings([&] { world.ApplySettings(originalSettings); });
     auto settings = originalSettings;
     settings.synchronous_mode = true;
     settings.fixed_delta_seconds = 0.05;
@@ -422,6 +640,11 @@ int main() {
     const auto lidar_transform = cg::Transform(cg::Location(-0.5, 0, 1.8));
     auto lidar_actor = world.SpawnActor(lidar_bp, lidar_transform, ego_actor.get());
     auto lidar = boost::static_pointer_cast<cc::Sensor>(lidar_actor);
+    const auto buffer = std::make_shared<ScanBuffer>();
+    ScopeExit removeLidar([&] {
+        try { lidar->Stop(); } catch (...) {}
+        lidar_actor->Destroy();
+    });
 
     // Ground truth is used ONLY to establish the exercise origin and
     // to evaluate/render results below, never in ScanMatcher::update().
@@ -434,16 +657,16 @@ int main() {
     viewer->registerKeyboardCallback(keyboardEventOccurred, (void*)&viewer);
     renderPointCloud(viewer, mapCloud, "map", Color(0, 0, 1));
 
-    ScanBuffer buffer;
-    lidar->Listen([&buffer](auto data) {
+    lidar->Listen([buffer](auto data) {
         auto scan = boost::static_pointer_cast<csd::LidarMeasurement>(data);
-        buffer.push(*scan);
+        buffer->push(*scan);
     });
 
     double maxError = 0.0;
+    bool receivedFirstScan = false;
     while (!viewer->wasStopped()) {
         viewer->spinOnce(1);
-        while (!commands.empty()) {
+        while (receivedFirstScan && !commands.empty()) {
             const auto response = commands.front();
             commands.erase(commands.begin());
             accuate(response, control);
@@ -455,32 +678,37 @@ int main() {
                                       0, 0, 0, 1);
             refresh_view = false;
         }
-        if (!buffer.ready.load()) {
-            world.Tick(5s);
-            // Allow the sensor callback to deliver this frame before the
-            // next simulation tick. The server is paused during matching.
-            const auto deadline = std::chrono::steady_clock::now() + 500ms;
-            while (!buffer.ready.load() &&
-                   std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(2ms);
-            }
-            continue;
+        // Exactly one synchronous tick for each localization cycle.
+        const std::uint64_t expectedFrame = world.Tick(10s);
+        const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+        PointCloudT::Ptr scanCloud;
+        do {
+            scanCloud = buffer->take(expectedFrame);
+            if (!scanCloud) std::this_thread::sleep_for(2ms);
+        } while (!scanCloud && std::chrono::steady_clock::now() < deadline);
+
+        if (scanCloud) {
+            receivedFirstScan = true;
+            // Step 1: Voxel-grid downsampling.
+            const PointCloudT::Ptr cloudFiltered = voxelFilter(scanCloud);
+
+            // Step 2: LiDAR-only localization (map ICP with keyframe prior).
+            const Matrix poseTransform = matcher.update(cloudFiltered);
+            pose = getPose(poseTransform.cast<double>());
+
+            // Step 3: Transform the raw scan into the reference map frame.
+            PointCloudT::Ptr transformedCloud(new PointCloudT);
+            pcl::transformPointCloud(*cloudFiltered, *transformedCloud,
+                                     matcher.scanTransform());
+            viewer->removePointCloud("scan");
+            renderPointCloud(viewer, transformedCloud, "scan",
+                             Color(1, 0, 0), 2);
+        } else {
+            // A missing sensor frame is visible as a localization failure.
+            // Continue evaluating the last estimate rather than hiding error.
+            matcher.missingFrame();
+            std::cerr << "No LiDAR scan for frame " << expectedFrame << std::endl;
         }
-
-        const PointCloudT::Ptr scanCloud = buffer.get();
-
-        // TODO 1: Voxel-grid downsampling.
-        const PointCloudT::Ptr cloudFiltered = voxelFilter(scanCloud);
-
-        // TODO 2: LiDAR-only pose estimation (scan-to-scan + scan-to-map ICP).
-        const Matrix poseTransform = matcher.update(cloudFiltered);
-        pose = getPose(poseTransform.cast<double>());
-
-        // TODO 3: Transform the scan into the map frame and render it.
-        PointCloudT::Ptr transformedCloud(new PointCloudT);
-        pcl::transformPointCloud(*cloudFiltered, *transformedCloud, poseTransform);
-        viewer->removePointCloud("scan");
-        renderPointCloud(viewer, transformedCloud, "scan", Color(1, 0, 0), 2);
 
         // Evaluation only. Preserve the original distance/error criteria.
         Pose truePose = asPose(vehicle->GetTransform()) - poseRef;
@@ -520,12 +748,9 @@ int main() {
                             0.0, 1.0, 0.0, "eval", 0);
         }
 
-        buffer.resume();
     }
-
-    lidar->Stop();
-    lidar_actor->Destroy();
-    ego_actor->Destroy();
-    world.ApplySettings(originalSettings);
     return 0;
+} catch (const std::exception& e) {
+    std::cerr << "cloud_loc failed: " << e.what() << std::endl;
+    return 1;
 }
