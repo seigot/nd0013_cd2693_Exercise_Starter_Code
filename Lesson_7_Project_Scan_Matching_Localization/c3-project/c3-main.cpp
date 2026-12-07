@@ -19,6 +19,7 @@
 #include <Eigen/Geometry>
 #include <Eigen/LU>
 #include <pcl/visualization/pcl_visualizer.h>
+#include <pcl/visualization/point_cloud_color_handlers.h>
 #include "helper.h"
 
 #include <algorithm>
@@ -31,8 +32,10 @@
 #include <iostream>
 #include <fstream>
 #include <iomanip>
+#include <sstream>
 #include <limits>
 #include <mutex>
+#include <condition_variable>
 #include <memory>
 #include <map>
 #include <string>
@@ -173,7 +176,8 @@ struct Match {
 Match registerCloud(const PointCloudT::ConstPtr& source,
                     const PointCloudT::ConstPtr& target, Tree& tree,
                     const Matrix& guess, float coarseRadius = 2.0f,
-                    int coarseIterations = 18, int fineIterations = 18) {
+                    int coarseIterations = 18, int fineIterations = 18,
+                    std::size_t sampleLimit = 2400) {
     Match result;
     result.transform = guess;
     if (source->size() < 40 || target->size() < 40 ||
@@ -181,7 +185,8 @@ Match registerCloud(const PointCloudT::ConstPtr& source,
 
     Matrix t = guess;
     const std::size_t stride =
-        std::max<std::size_t>(1, (source->size() + 2399) / 2400);
+        std::max<std::size_t>(1, (source->size() + sampleLimit - 1) /
+                                  sampleLimit);
     std::vector<int> index(1);
     std::vector<float> distance2(1);
 
@@ -377,8 +382,8 @@ MotionObservation makeMotionObservation(const VelocityEstimate& velocity,
 // ONLY from the first LiDAR scan; no runtime ground truth is used.
 class ScanMatcher {
 public:
-    explicit ScanMatcher(const PointCloudT::ConstPtr& map)
-        : map_(landmarks(map)) {
+    explicit ScanMatcher(const PointCloudT::ConstPtr& map, int updateHz = 40)
+        : map_(landmarks(map)), updateHz_(updateHz) {
         mapTree_.setInputCloud(map_);
         std::cout << "Registration map landmarks: " << map_->size()
                   << std::endl;
@@ -407,8 +412,22 @@ public:
         // the velocity estimate.
         const Matrix odomPrediction = odomPose_ * odomDelta_;
         const Matrix keyGuess = keyPose_.inverse() * odomPrediction;
-        const Match odom = registerCloud(current, keyframe_, keyTree_,
-                                         keyGuess, 1.8f, 14, 12);
+        const bool highRate = updateHz_ >= 40;
+        // Shorter frame intervals need fewer ICP refinements. Retry the
+        // more detailed registration whenever the fast result is weak.
+        Match odom = registerCloud(current, keyframe_, keyTree_,
+                                   keyGuess, 1.8f,
+                                   highRate ? 10 : 14,
+                                   highRate ? 10 : 12,
+                                   highRate ? 1800 : 2400);
+        if (highRate && (!odom.valid ||
+                         !odom.quality.usable(0.48f, 0.55f))) {
+            const Match refined = registerCloud(
+                current, keyframe_, keyTree_, keyGuess, 1.8f, 14, 12);
+            if (refined.valid && (!odom.valid ||
+                                 refined.quality.cost < odom.quality.cost))
+                odom = refined;
+        }
         const Matrix odomCandidate = keyPose_ * odom.transform;
         const Matrix measuredMotion = odomPose_.inverse() * odomCandidate;
         const bool lidarOdomOK = odom.valid &&
@@ -463,7 +482,11 @@ public:
         // Prefer a hypothesis near the independent motion prediction.
         const float priorWeight = odomStrong ? 0.025f : 0.006f;
         float seedScore = priorQuality.cost;
-        for (int j = -4; j <= 4; ++j) {
+        // Keep map alignment on EVERY LiDAR frame. Only the costly
+        // extended seed search is reduced when the prior already agrees.
+        const int searchSteps = highRate &&
+            priorQuality.usable(0.55f, 0.50f) ? 2 : 4;
+        for (int j = -searchSteps; j <= searchSteps; ++j) {
             if (j == 0) continue;
             const float offset = 0.30f * j;
             Matrix hypothesis = predicted;
@@ -477,7 +500,7 @@ public:
         }
 
         bool broadRelocalization = false;
-        if (!radarOK && (updates_ % 5 == 0) &&
+        if (!radarOK && (updates_ % std::max(1, updateHz_ / 4) == 0) &&
             xyDistance(motion) < 0.12f && priorQuality.overlap < 0.75f &&
             (!odom.valid || odom.quality.overlap < 0.78f ||
              odom.quality.rmse > 0.22f)) {
@@ -519,14 +542,17 @@ public:
         }
 
         Match best = registerCloud(current, map_, mapTree_, seed,
-                                   1.8f, 13, 13);
+                                   1.8f, highRate ? 10 : 13,
+                                   highRate ? 10 : 13,
+                                   highRate ? 1800 : 2400);
         const auto mapCandidateOK = [&](const Match& candidate) {
             if (acceptableMap(candidate, predicted)) return true;
             if (!broadRelocalization || !acceptableMap(candidate, seed) ||
                 !candidate.quality.usable(0.50f, 0.60f)) return false;
             return priorQuality.cost - candidate.quality.cost > 0.065f;
         };
-        if (!mapCandidateOK(best)) {
+        if (!mapCandidateOK(best) || (highRate &&
+            !best.quality.usable(0.48f, 0.55f))) {
             const Match alternative = registerCloud(
                 current, map_, mapTree_, predicted, 2.7f, 20, 16);
             if (acceptableMap(alternative, predicted) &&
@@ -692,7 +718,7 @@ public:
         }
 
         lastQuality_ = measure(current, mapTree_, pose_);
-        if (++updates_ % 10 == 0) {
+        if (++updates_ % std::max(1, updateHz_ / 2) == 0) {
             std::cout << status_ << " | pose: "
                       << pose_(0, 3) << ", " << pose_(1, 3)
                       << " | odom: " << odomPose_(0, 3) << ", "
@@ -733,7 +759,7 @@ private:
         if (!match.valid || !match.quality.usable(0.30f, 0.70f))
             return false;
         const Matrix change = prior.inverse() * match.transform;
-        // The 50 ms step makes multi-metre jumps implausible at the
+        // The short simulation step makes multi-metre jumps implausible at the
         // exercise's speeds. Use a generous recovery bound.
         return xyDistance(change) <= 2.0f &&
             std::abs(change(2, 3)) <= 1.0f &&
@@ -824,6 +850,7 @@ private:
     }
 
     PointCloudT::ConstPtr map_, keyframe_;
+    const int updateHz_;
     Tree mapTree_, keyTree_;
     Matrix pose_ = Matrix::Identity();
     Matrix keyPose_ = Matrix::Identity();
@@ -903,6 +930,7 @@ Pose asPose(const cg::Transform& t) {
 // Never mix points from different frames or evaluate a stale scan.
 struct ScanBuffer {
     std::mutex mutex;
+    std::condition_variable ready;
     std::uint64_t frameId = 0;
     PointCloudT::Ptr completed;
 
@@ -915,15 +943,21 @@ struct ScanBuffer {
             }
         }
         if (frame->size() < 100) return;
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!completed || scan.GetFrame() >= frameId) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (scan.GetFrame() < frameId) return;
             frameId = scan.GetFrame();
             completed = frame;
         }
+        ready.notify_one();
     }
 
-    PointCloudT::Ptr take(std::uint64_t expected) {
-        std::lock_guard<std::mutex> lock(mutex);
+    PointCloudT::Ptr waitFor(std::uint64_t expected,
+                             std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mutex);
+        ready.wait_for(lock, timeout, [&] {
+            return completed && frameId >= expected;
+        });
         if (completed && frameId < expected) completed.reset();
         if (!completed || frameId != expected) return PointCloudT::Ptr();
         PointCloudT::Ptr result = completed;
@@ -1014,16 +1048,22 @@ private:
 int main(int argc, char** argv) try {
     bool withMotionPrior = false;
     bool recordScans = false;
+    int updateHz = 40;
     for (int i = 1; i < argc; ++i) {
         const std::string option = argv[i];
         if (option == "--motion-prior") withMotionPrior = true;
         else if (option == "--record-scans") recordScans = true;
+        else if (option == "--hz=20") updateHz = 20;
+        else if (option == "--hz=30") updateHz = 30;
+        else if (option == "--hz=40") updateHz = 40;
         else {
-            std::cerr << "Usage: ./cloud_loc [--motion-prior] [--record-scans]"
+            std::cerr << "Usage: ./cloud_loc [--hz=20|30|40] [--motion-prior] [--record-scans]"
                       << std::endl;
             return 1;
         }
     }
+    const double simulationDt = 1.0 / updateHz;
+    const unsigned replayInterval = std::max(1, updateHz / 4);
     std::cout << (withMotionPrior ?
         "Mode: LiDAR map ICP + optional radar/compass prediction" :
         "Mode: LiDAR-only localization") << std::endl;
@@ -1041,7 +1081,7 @@ int main(int argc, char** argv) try {
         std::cerr << "Map has too few points." << std::endl;
         return 1;
     }
-    ScanMatcher matcher(registrationMap);
+    ScanMatcher matcher(registrationMap, updateHz);
 
     auto client = cc::Client("localhost", 2000);
     client.SetTimeout(10s);
@@ -1059,24 +1099,29 @@ int main(int argc, char** argv) try {
     ScopeExit removeVehicle([&] { ego_actor->Destroy(); });
     auto vehicle = boost::static_pointer_cast<cc::Vehicle>(ego_actor);
 
-    // Use a fixed 0.05 s simulation step so a 20 Hz LiDAR completes
-    // a full 360-degree rotation at every simulation step.
+    // The simulation step and LiDAR rotation frequency use the same
+    // rate, so each frame contains a complete 360-degree scan.
     const auto originalSettings = world.GetSettings();
     ScopeExit restoreSettings([&] { world.ApplySettings(originalSettings); });
     auto settings = originalSettings;
     settings.synchronous_mode = true;
-    settings.fixed_delta_seconds = 0.05;
+    settings.fixed_delta_seconds = simulationDt;
     world.ApplySettings(settings);
-    std::cout << "Synchronous simulation: 20 Hz, full LiDAR revolutions"
-              << std::endl;
+    std::cout << "Synchronous simulation: " << updateHz
+              << " Hz, " << simulationDt * 1000.0
+              << " ms/tick, full LiDAR revolutions" << std::endl;
 
     auto lidar_bp = *(blueprint_library->Find("sensor.lidar.ray_cast"));
     lidar_bp.SetAttribute("upper_fov", "15");
     lidar_bp.SetAttribute("lower_fov", "-25");
     lidar_bp.SetAttribute("channels", "32");
     lidar_bp.SetAttribute("range", "30");
-    lidar_bp.SetAttribute("rotation_frequency", "20");
-    lidar_bp.SetAttribute("points_per_second", "500000");
+    lidar_bp.SetAttribute("rotation_frequency", std::to_string(updateHz));
+    // Approximately 18,000 rays/frame at 40 Hz. Preserve the original
+    // density in the 20 Hz compatibility mode.
+    const int raysPerFrame = updateHz == 20 ? 25000 : 18000;
+    lidar_bp.SetAttribute("points_per_second",
+                          std::to_string(updateHz * raysPerFrame));
     const auto lidar_transform = cg::Transform(cg::Location(-0.5, 0, 1.8));
     auto lidar_actor = world.SpawnActor(lidar_bp, lidar_transform, ego_actor.get());
     auto lidar = boost::static_pointer_cast<cc::Sensor>(lidar_actor);
@@ -1104,7 +1149,8 @@ int main(int argc, char** argv) try {
         radarBp.SetAttribute("horizontal_fov", "120");
         radarBp.SetAttribute("vertical_fov", "20");
         radarBp.SetAttribute("range", "80");
-        radarBp.SetAttribute("points_per_second", "3000");
+        radarBp.SetAttribute("points_per_second",
+                             std::to_string(updateHz * 125));
         for (unsigned i = 0; i < 2; ++i) {
             const float mountYaw = i ? static_cast<float>(pi) : 0.0f;
             auto actor = world.SpawnActor(radarBp,
@@ -1157,6 +1203,9 @@ int main(int argc, char** argv) try {
         "true_x,true_y,estimate_x,estimate_y,odom_x,odom_y,"
         "pose_error_m,max_error_m,radar_speed_mps,radar_inliers,radar_valid,status\n";
     diagnostics << std::fixed << std::setprecision(6);
+    unsigned wallUpdateCount = 0;
+    double wallUpdatesHz = 0.0;
+    auto wallRateStart = std::chrono::steady_clock::now();
     while (!viewer->wasStopped()) {
         viewer->spinOnce(1);
         while (receivedFirstScan && (!withMotionPrior || motionReceived >= 2)
@@ -1174,12 +1223,9 @@ int main(int argc, char** argv) try {
         }
         // Exactly one synchronous tick for each localization cycle.
         const std::uint64_t expectedFrame = world.Tick(10s);
-        const auto deadline = std::chrono::steady_clock::now() + 1500ms;
-        PointCloudT::Ptr scanCloud;
-        do {
-            scanCloud = buffer->take(expectedFrame);
-            if (!scanCloud) std::this_thread::sleep_for(2ms);
-        } while (!scanCloud && std::chrono::steady_clock::now() < deadline);
+        // Wake immediately when the matching sensor frame arrives,
+        // instead of repeatedly sleeping/polling for it.
+        PointCloudT::Ptr scanCloud = buffer->waitFor(expectedFrame, 1500ms);
 
         MotionObservation motionObservation;
         if (withMotionPrior) {
@@ -1198,15 +1244,16 @@ int main(int argc, char** argv) try {
                 const VelocityEstimate velocity = fitRadarVelocity(packet.rays);
                 motionObservation = makeMotionObservation(velocity,
                     packet.compass, initialCompass,
-                    static_cast<float>(poseRef.rotation.yaw), 0.05f);
+                    static_cast<float>(poseRef.rotation.yaw),
+                    static_cast<float>(simulationDt));
             }
             if (motionObservation.valid) ++motionReceived;
-            else if (++motionMissed % 20 == 0)
+            else if (++motionMissed % updateHz == 0)
                 std::cerr << "Optional motion sensor unavailable on frame "
                           << expectedFrame << std::endl;
             // If radar has not provided usable data at startup, report the
             // issue and permit the standard LiDAR-only fallback.
-            if (motionReceived < 2 && motionMissed > 40) {
+            if (motionReceived < 2 && motionMissed > 2u * updateHz) {
                 std::cerr << "Motion prior not available; restart without "
                           << "--motion-prior to use LiDAR only." << std::endl;
                 return 1;
@@ -1215,12 +1262,13 @@ int main(int argc, char** argv) try {
         double localizationMs = -1.0;
         if (scanCloud) {
             receivedFirstScan = true;
+            ++wallUpdateCount;
             // Step 1: Voxel-grid downsampling.
             const PointCloudT::Ptr cloudFiltered = voxelFilter(scanCloud);
 
             // Step 2: LiDAR-only localization (map ICP with keyframe prior).
             const auto localizationStart = std::chrono::steady_clock::now();
-            if (recordScans && replay && expectedFrame % 5 == 0) {
+            if (recordScans && replay && expectedFrame % replayInterval == 0) {
                 // Sequence: uint64 frame, uint32 point count, float32 XYZ.
                 const std::uint32_t count =
                     static_cast<std::uint32_t>(cloudFiltered->size());
@@ -1237,7 +1285,7 @@ int main(int argc, char** argv) try {
             const Matrix poseTransform = matcher.update(cloudFiltered, motionObservation);
             localizationMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - localizationStart).count();
-            if (expectedFrame % 20 == 0) {
+            if (expectedFrame % updateHz == 0) {
                 std::cout << "Frame " << expectedFrame << " | localization: "
                           << localizationMs << " ms" << std::endl;
             }
@@ -1247,9 +1295,15 @@ int main(int argc, char** argv) try {
             PointCloudT::Ptr transformedCloud(new PointCloudT);
             pcl::transformPointCloud(*cloudFiltered, *transformedCloud,
                                      matcher.scanTransform());
-            viewer->removePointCloud("scan");
-            renderPointCloud(viewer, transformedCloud, "scan",
-                             Color(1, 0, 0), 2);
+            // Reuse the existing VTK actor rather than recreating it
+            // on every frame. This only affects rendering, not matching.
+            pcl::visualization::PointCloudColorHandlerCustom<PointT>
+                scanColor(transformedCloud, 255, 0, 0);
+            if (!viewer->updatePointCloud<PointT>(transformedCloud,
+                                                 scanColor, "scan")) {
+                renderPointCloud(viewer, transformedCloud, "scan",
+                                 Color(1, 0, 0), 2);
+            }
         } else {
             // A missing sensor frame is visible as a localization failure.
             // Continue evaluating the last estimate rather than hiding error.
@@ -1288,7 +1342,22 @@ int main(int argc, char** argv) try {
                     << motionObservation.speed << ',' << motionObservation.inliers << ','
                     << (motionObservation.valid ? 1 : 0) << ','
                     << matcher.status() << '\n';
-        if (expectedFrame % 20 == 0) diagnostics.flush();
+        if (expectedFrame % updateHz == 0) diagnostics.flush();
+
+        const auto wallNow = std::chrono::steady_clock::now();
+        const double elapsed = std::chrono::duration<double>(
+            wallNow - wallRateStart).count();
+        if (elapsed >= 1.0) {
+            wallUpdatesHz = wallUpdateCount / elapsed;
+            wallUpdateCount = 0;
+            wallRateStart = wallNow;
+        }
+        std::ostringstream rateText;
+        rateText << "Update: " << updateHz << " Hz sim / "
+                 << std::fixed << std::setprecision(1) << wallUpdatesHz
+                 << " Hz wall";
+        viewer->addText(rateText.str(), 15, 160, 15,
+                        1.0, 1.0, 1.0, "updateRate", 0);
 
         viewer->addText("Distance: " + std::to_string(distDriven) + " m",
                         15, 105, 20, 1.0, 1.0, 1.0, "dist", 0);
