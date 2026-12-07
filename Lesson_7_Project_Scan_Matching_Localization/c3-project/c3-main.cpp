@@ -391,6 +391,7 @@ public:
 
     Matrix update(const PointCloudT::ConstPtr& scan,
                   const MotionObservation& motionObservation = MotionObservation()) {
+        clearDiagnostics();
         if (scan->size() < 100) {
             status_ = "LOST: insufficient LiDAR returns";
             return pose_;
@@ -432,17 +433,22 @@ public:
         const Matrix measuredMotion = odomPose_.inverse() * odomCandidate;
         const bool lidarOdomOK = odom.valid &&
             odom.quality.usable(0.42f, 0.60f) &&
-            xyDistance(measuredMotion) <= 2.0f &&
-            std::abs(measuredMotion(2, 3)) < 0.8f &&
-            rotationAngle(measuredMotion) < 0.30f;
-        const bool radarOK = motionObservation.valid;
+            plausibleStep(odomPose_, odomCandidate);
+        const bool radarOK = motionObservation.valid &&
+            motionObservation.delta.allFinite() &&
+            motionObservation.delta.norm() <= maxStep() &&
+            std::abs(wrapAngle(motionObservation.yaw - yawOf(odomPose_)))
+                <= maxRotation();
         const bool odomOK = radarOK || lidarOdomOK;
         const bool odomStrong = radarOK || (lidarOdomOK &&
             odom.quality.usable(0.55f, 0.45f));
         const Matrix previousPose = pose_;
         const Matrix previousOdom = odomPose_;
 
+        // Motion extrapolation is a local seed, not an observation.
         Matrix motion = odomDelta_;
+        if (!plausibleStep(Matrix::Identity(), motion))
+            motion = Matrix::Identity();
         Matrix predicted = previousPose * motion;
         if (radarOK) {
             // Optional sensor fusion mode. A measured physical velocity
@@ -484,11 +490,11 @@ public:
         float seedScore = priorQuality.cost;
         // Keep map alignment on EVERY LiDAR frame. Only the costly
         // extended seed search is reduced when the prior already agrees.
-        const int searchSteps = highRate &&
-            priorQuality.usable(0.55f, 0.50f) ? 2 : 4;
+        const int searchSteps = 2;
+        const float searchSpacing = 0.5f * maxMapInnovation();
         for (int j = -searchSteps; j <= searchSteps; ++j) {
             if (j == 0) continue;
-            const float offset = 0.30f * j;
+            const float offset = searchSpacing * j;
             Matrix hypothesis = predicted;
             hypothesis.block<2, 1>(0, 3) += offset * forward;
             const Quality q = measure(current, mapTree_, hypothesis);
@@ -499,63 +505,31 @@ public:
             }
         }
 
-        bool broadRelocalization = false;
-        if (!radarOK && (updates_ % std::max(1, updateHz_ / 4) == 0) &&
-            xyDistance(motion) < 0.12f && priorQuality.overlap < 0.75f &&
-            (!odom.valid || odom.quality.overlap < 0.78f ||
-             odom.quality.rmse > 0.22f)) {
-            // Search a wider part of the longitudinal corridor rather
-            // than letting an apparently stationary ICP freeze forever.
-            // Candidate selection uses LiDAR/map geometry only.
-            Matrix farBest = seed;
-            Quality farQuality = measure(current, mapTree_, seed);
-            float farScore = farQuality.cost;
-            float farOffset = 0.0f;
-            for (int j = -16; j <= 16; ++j) {
-                if (std::abs(j) < 3) continue;
-                Matrix h = predicted;
-                const float offset = 0.50f * j;
-                h.block<2, 1>(0, 3) += offset * forward;
-                Quality q = measure(current, mapTree_, h);
-                const float candidateScore = q.cost + 0.0015f * std::abs(offset);
-                if (q.usable(0.45f, 0.65f) && candidateScore < farScore) {
-                    farBest = h;
-                    farQuality = q;
-                    farScore = candidateScore;
-                    farOffset = offset;
-                }
-            }
-            if (std::abs(farOffset) >= 1.5f &&
-                priorQuality.cost - farQuality.cost > 0.055f) {
-                // Do not accept repeated or ambiguous wall matches.
-                Matrix a = farBest, b = farBest;
-                a.block<2, 1>(0, 3) += 0.8f * forward;
-                b.block<2, 1>(0, 3) -= 0.8f * forward;
-                const float distinct = std::min(
-                    measure(current, mapTree_, a).cost,
-                    measure(current, mapTree_, b).cost) - farQuality.cost;
-                if (distinct > 0.025f) {
-                    seed = farBest;
-                    broadRelocalization = true;
-                }
-            }
-        }
+        // In continuous tracking, do not search other sections of a
+        // repetitive road. A global relocalization needs separate
+        // verification; accepting it as a normal tick can teleport the pose.
 
         Match best = registerCloud(current, map_, mapTree_, seed,
                                    1.8f, highRate ? 10 : 13,
                                    highRate ? 10 : 13,
                                    highRate ? 1800 : 2400);
         const auto mapCandidateOK = [&](const Match& candidate) {
-            if (acceptableMap(candidate, predicted)) return true;
-            if (!broadRelocalization || !acceptableMap(candidate, seed) ||
-                !candidate.quality.usable(0.50f, 0.60f)) return false;
-            return priorQuality.cost - candidate.quality.cost > 0.065f;
+            if (!acceptableMap(candidate, predicted) ||
+                !plausibleStep(previousPose, candidate.transform))
+                return false;
+            // With no independently reliable odometry, require a
+            // stronger map observation instead of trusting any low-overlap
+            // nearest-neighbour fit.
+            if (!odomStrong &&
+                !candidate.quality.usable(0.50f, 0.48f))
+                return false;
+            return true;
         };
         if (!mapCandidateOK(best) || (highRate &&
             !best.quality.usable(0.48f, 0.55f))) {
             const Match alternative = registerCloud(
                 current, map_, mapTree_, predicted, 2.7f, 20, 16);
-            if (acceptableMap(alternative, predicted) &&
+            if (mapCandidateOK(alternative) &&
                 (!mapCandidateOK(best) ||
                  alternative.quality.cost < best.quality.cost)) {
                 best = alternative;
@@ -566,7 +540,9 @@ public:
             (mapCompatible_ || best.quality.usable(0.55f, 0.50f));
         float mapLongitudinal = 0;
         float axialSharpness = 0;
-        bool recoveredMap = false;
+        const float proposedOdomStep = xyDistance(measuredMotion);
+        const float proposedMapInnovation = xyDistance(
+            predicted.inverse() * best.transform);
         if (mapOK) {
             mapCompatible_ = true;
             if (radarOK) {
@@ -592,11 +568,6 @@ public:
                 pose_(2, 3) += 0.25f *
                     (best.transform(2, 3) - predicted(2, 3));
                 status_ = "LiDAR map ICP + Doppler motion";
-            } else if (broadRelocalization &&
-                       !acceptableMap(best, predicted)) {
-                pose_ = best.transform;
-                recoveredMap = true;
-                status_ = "LiDAR map relocalized";
             } else if (odomStrong) {
                 // A valid ICP match does not imply that all three axes
                 // are observed equally well. Check the cost on either
@@ -620,19 +591,12 @@ public:
                     predicted.block<2, 1>(0, 3);
                 const float along = correction.dot(forward);
                 const Eigen::Vector2f across = correction - along * forward;
-                if (xyDistance(motion) < 0.075f &&
-                    std::abs(along) > 0.18f &&
-                    best.quality.usable(0.55f, 0.55f) &&
-                    axialSharpness > 0.045f && improvement > 0.035f) {
-                    // A clear absolute map match outweighs an apparently
-                    // stationary odometry measurement. Re-anchor only
-                    // on this independently verified recovery event.
-                    pose_ = best.transform;
-                    recoveredMap = true;
-                    status_ = "Map ICP (stationary odometry overridden)";
-                } else {
+                {
+                    // Corrections must never reset the independent
+                    // odometry or become the next frame's velocity.
                     mapLongitudinal = axialConfident ?
-                        std::max(-0.12f, std::min(0.12f, 0.30f * along)) : 0.0f;
+                        std::max(-maxMapInnovation() * 0.4f,
+                            std::min(maxMapInnovation() * 0.4f, 0.30f * along)) : 0.0f;
 
                     pose_ = predicted;
                     pose_.block<2, 1>(0, 3) += 0.55f * across +
@@ -673,10 +637,10 @@ public:
                         "Map ICP + LiDAR motion (axial prior)";
                 }
             } else {
-                // Scan-to-map remains an independent absolute observation
-                // when scan-to-scan geometry is not sufficiently reliable.
+                // A locally plausible map observation may fill a short
+                // gap; never let it select a distant road segment.
                 pose_ = best.transform;
-                status_ = "Scan-to-map ICP";
+                status_ = "Scan-to-map ICP (local gate)";
             }
             lostFrames_ = 0;
         } else if (odomOK) {
@@ -691,23 +655,23 @@ public:
             odomDelta_ = Matrix::Identity();
         }
 
-        // If only the map could localize this frame, keep the odometry
-        // frame continuous through the short gap. Do not feed ordinary
-        // accepted map corrections back into valid scan-to-scan motion.
-        if (recoveredMap) {
-            odomPose_ = pose_;
-            odomDelta_ = previousPose.inverse() * pose_;
+        // Final gate on EVERY branch, including map-only and sensor fusion.
+        // A plausible step is necessary but not sufficient for accuracy.
+        if (!plausibleStep(previousPose, pose_)) {
+            pose_ = odomOK && plausibleStep(previousPose, predicted)
+                ? predicted : previousPose;
+            status_ = "JUMP REJECTED";
+            ++lostFrames_;
+        }
+        // Never turn a map correction into a scan-to-scan velocity.
+        // If odometry is unavailable, refresh its keyframe in its own
+        // coordinate frame and restart its local motion measurement.
+        if (!odomOK) {
+            odomDelta_ = Matrix::Identity();
             keyframe_ = current;
             keyTree_.setInputCloud(keyframe_);
             keyPose_ = odomPose_;
-        } else if (!odomOK && mapOK) {
-            const Matrix actualMotion = previousPose.inverse() * pose_;
-            odomPose_ = odomPose_ * actualMotion;
-            odomDelta_ = actualMotion;
-        }
-
-        if (odomOK && !recoveredMap) {
-            // Keyframe rollover depends on odometry motion alone.
+        } else {
             const Matrix keyMotion = keyPose_.inverse() * odomPose_;
             if (xyDistance(keyMotion) > 0.85f ||
                 rotationAngle(keyMotion) > 0.055f) {
@@ -716,6 +680,15 @@ public:
                 keyPose_ = odomPose_;
             }
         }
+
+        debugOdomStep_ = proposedOdomStep;
+        debugMapInnovation_ = proposedMapInnovation;
+        debugAcceptedStep_ = xyDistance(previousPose.inverse() * pose_);
+        debugOdomOverlap_ = odom.quality.overlap;
+        debugMapOverlap_ = best.quality.overlap;
+        debugMapRmse_ = best.quality.rmse;
+        debugOdomAccepted_ = odomOK;
+        debugMapAccepted_ = mapOK;
 
         lastQuality_ = measure(current, mapTree_, pose_);
         if (++updates_ % std::max(1, updateHz_ / 2) == 0) {
@@ -742,28 +715,55 @@ public:
     Matrix scanTransform() const { return pose_ * sensorCorrection_; }
     const std::string& status() const { return status_; }
     Matrix odometryTransform() const { return odomPose_; }
+    void writeDiagnostics(std::ostream& out) const {
+        out << debugOdomStep_ << ',' << debugMapInnovation_ << ','
+            << debugAcceptedStep_ << ',' << debugOdomOverlap_ << ','
+            << debugMapOverlap_ << ',' << debugMapRmse_ << ','
+            << debugOdomAccepted_ << ',' << debugMapAccepted_;
+    }
     void missingFrame() {
+        clearDiagnostics();
         status_ = "LOST: LiDAR frame unavailable";
         odomDelta_ = Matrix::Identity();
         ++lostFrames_;
     }
 
 private:
+    void clearDiagnostics() {
+        debugOdomStep_ = debugMapInnovation_ = debugAcceptedStep_ = 0;
+        debugOdomOverlap_ = debugMapOverlap_ = debugMapRmse_ = 0;
+        debugOdomAccepted_ = debugMapAccepted_ = false;
+    }
     PointCloudT::Ptr correctedLandmarks(const PointCloudT::ConstPtr& scan) {
         PointCloudT::Ptr corrected(new PointCloudT);
         pcl::transformPointCloud(*scan, *corrected, sensorCorrection_);
         return landmarks(corrected);
     }
 
+    // Conservative bounds for the exercise's medium-speed vehicle.
+    // Units are metres per simulation tick and radians per tick.
+    // Not ground truth and not a measurement of vehicle speed.
+    float maxStep() const { return 30.0f / updateHz_ + 0.06f; }
+    float maxRotation() const { return 1.5f / updateHz_ + 0.04f; }
+    float maxMapInnovation() const {
+        return 0.10f + 8.0f / updateHz_;
+    }
+    bool plausibleStep(const Matrix& from, const Matrix& to) const {
+        if (!from.allFinite() || !to.allFinite()) return false;
+        const Matrix change = from.inverse() * to;
+        return change.allFinite() && xyDistance(change) <= maxStep() &&
+            std::abs(change(2, 3)) <= 0.08f + 2.0f / updateHz_ &&
+            rotationAngle(change) <= maxRotation();
+    }
+
     bool acceptableMap(const Match& match, const Matrix& prior) const {
-        if (!match.valid || !match.quality.usable(0.30f, 0.70f))
+        if (!match.valid || !match.quality.usable(0.40f, 0.60f))
             return false;
         const Matrix change = prior.inverse() * match.transform;
-        // The short simulation step makes multi-metre jumps implausible at the
-        // exercise's speeds. Use a generous recovery bound.
-        return xyDistance(change) <= 2.0f &&
-            std::abs(change(2, 3)) <= 1.0f &&
-            rotationAngle(change) <= 0.35f &&
+        return change.allFinite() &&
+            xyDistance(change) <= maxMapInnovation() &&
+            std::abs(change(2, 3)) <= 0.15f &&
+            rotationAngle(change) <= maxRotation() &&
             std::abs(match.transform(2, 0)) < 0.30f &&
             std::abs(match.transform(2, 1)) < 0.30f;
     }
@@ -859,6 +859,9 @@ private:
     Matrix sensorCorrection_ = Matrix::Identity();
     Matrix odomDelta_ = Matrix::Identity();
     Quality lastQuality_;
+    float debugOdomStep_ = 0, debugMapInnovation_ = 0, debugAcceptedStep_ = 0;
+    float debugOdomOverlap_ = 0, debugMapOverlap_ = 0, debugMapRmse_ = 0;
+    bool debugOdomAccepted_ = false, debugMapAccepted_ = false;
     bool initialized_ = false;
     bool mapCompatible_ = false;
     unsigned updates_ = 0, lostFrames_ = 0;
@@ -1063,7 +1066,6 @@ int main(int argc, char** argv) try {
         }
     }
     const double simulationDt = 1.0 / updateHz;
-    const unsigned replayInterval = std::max(1, updateHz / 4);
     std::cout << (withMotionPrior ?
         "Mode: LiDAR map ICP + optional radar/compass prediction" :
         "Mode: LiDAR-only localization") << std::endl;
@@ -1201,7 +1203,9 @@ int main(int argc, char** argv) try {
     }
     diagnostics << "frame,scan_received,processing_ms,distance_m,"
         "true_x,true_y,estimate_x,estimate_y,odom_x,odom_y,"
-        "pose_error_m,max_error_m,radar_speed_mps,radar_inliers,radar_valid,status\n";
+        "pose_error_m,max_error_m,radar_speed_mps,radar_inliers,radar_valid,"
+        "odom_candidate_step_m,map_innovation_m,accepted_step_m,odom_overlap,"
+        "map_overlap,map_rmse_m,odom_candidate_ok,map_candidate_ok,status\n";
     diagnostics << std::fixed << std::setprecision(6);
     unsigned wallUpdateCount = 0;
     double wallUpdatesHz = 0.0;
@@ -1268,7 +1272,7 @@ int main(int argc, char** argv) try {
 
             // Step 2: LiDAR-only localization (map ICP with keyframe prior).
             const auto localizationStart = std::chrono::steady_clock::now();
-            if (recordScans && replay && expectedFrame % replayInterval == 0) {
+            if (recordScans && replay) {
                 // Sequence: uint64 frame, uint32 point count, float32 XYZ.
                 const std::uint32_t count =
                     static_cast<std::uint32_t>(cloudFiltered->size());
@@ -1340,8 +1344,9 @@ int main(int argc, char** argv) try {
                     << odomDebug(0, 3) << ',' << odomDebug(1, 3) << ','
                     << poseError << ',' << maxError << ','
                     << motionObservation.speed << ',' << motionObservation.inliers << ','
-                    << (motionObservation.valid ? 1 : 0) << ','
-                    << matcher.status() << '\n';
+                    << (motionObservation.valid ? 1 : 0) << ',';
+        matcher.writeDiagnostics(diagnostics);
+        diagnostics << ',' << matcher.status() << '\n';
         if (expectedFrame % updateHz == 0) diagnostics.flush();
 
         const auto wallNow = std::chrono::steady_clock::now();
